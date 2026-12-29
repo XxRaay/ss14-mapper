@@ -1,0 +1,2825 @@
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  Blocks,
+  Eye,
+  FileCode2,
+  Grid3x3,
+  Layers,
+  Pipette,
+  Redo2,
+  RefreshCw,
+  RotateCw,
+  Settings,
+  Stamp,
+  Sun,
+  Trash2,
+  Undo2,
+  Wrench,
+} from 'lucide-react';
+import type {
+  ActiveTool,
+  ClipboardData,
+  CopiedComponentData,
+  DecalProto,
+  EntityProto,
+  LayerVisibility,
+  MapGridMeta,
+  NoiseDecalItem,
+  NoiseTileItem,
+  PlacedDecal,
+  PlacedEntity,
+  PlacedTile,
+  PlacementModeOption,
+  SerializedGridData,
+  SS14IndexPayload,
+  TileProto,
+  ToolPanelTab,
+} from './types/ss14.ts';
+import { SS14ParallaxRenderer } from './engine/parallax.ts';
+import { getNeighborPipesMask, isBasicGasPipeId, maskToGasPipeShape } from './engine/pipes.ts';
+import { coordHashRng, getShapeCells, pickWeighted, type ShapeKind } from './engine/shapes.ts';
+import { computeTileFloodFill } from './engine/floodfill.ts';
+import {
+  hashTileVariant,
+  renderMapperCanvas,
+  tileKey,
+  type CameraState,
+  type HoverState,
+} from './engine/renderer.ts';
+import { spriteCache } from './engine/sprites.ts';
+import { EntitySpawnWindow } from './components/EntitySpawnWindow.tsx';
+import { TileSpawnWindow } from './components/TileSpawnWindow.tsx';
+import { DecalSpawnWindow } from './components/DecalSpawnWindow.tsx';
+import { ToolsWindow, type CompApplyMask } from './components/ToolsWindow.tsx';
+import { MapIOModal } from './components/MapIOModal.tsx';
+import { SetupModal } from './components/SetupModal.tsx';
+import { getMessages, localeToUiLang, type UiLang } from './i18n.ts';
+import type { ImportResult } from './engine/ss14MapIO.ts';
+import { splitGridIntoConnectedIslands } from './engine/gridSplit.ts';
+import { DecalIcon, EntityIcon, TileIcon } from './components/SpritePreview.tsx';
+
+type HistoryEntry =
+  | { kind: 'tile'; key: string; prev: PlacedTile | undefined; next: PlacedTile | undefined }
+  | { kind: 'entity-add'; ent: PlacedEntity }
+  | { kind: 'entity-remove'; ent: PlacedEntity }
+  | { kind: 'entity-update'; uid: number; prevProtoId: string; prevRot: number; prevColor?: string; nextProtoId: string; nextRot: number; nextColor?: string }
+  | { kind: 'decal-add'; dec: PlacedDecal }
+  | { kind: 'decal-remove'; dec: PlacedDecal }
+  | { kind: 'decal-update'; uid: number; prev: PlacedDecal; next: PlacedDecal }
+  | { kind: 'batch'; ops: HistoryEntry[] };
+
+const FAVS_STORAGE_KEY = 'ss14-mapper-favs-v1';
+const MAP_STORAGE_KEY = 'ss14-mapper-map-v1';
+
+const DEFAULT_LAYERS: LayerVisibility = {
+  tiles: true,
+  decals: true,
+  walls: true,
+  windows: true,
+  doors: true,
+  power: true,
+  pipes: true,
+  furniture: true,
+  other: true,
+  airtightOverlay: false,
+  lightingEnabled: false,
+  ambientDarkness: 0.72,
+  atmosOverlay: false,
+};
+
+function loadFavs(): { entities: string[]; tiles: string[]; decals: string[] } {
+  try {
+    const raw = localStorage.getItem(FAVS_STORAGE_KEY);
+    if (!raw) return { entities: [], tiles: [], decals: [] };
+    const parsed = JSON.parse(raw);
+    return {
+      entities: Array.isArray(parsed?.entities) ? parsed.entities.map(String) : [],
+      tiles: Array.isArray(parsed?.tiles) ? parsed.tiles.map(String) : [],
+      decals: Array.isArray(parsed?.decals) ? parsed.decals.map(String) : [],
+    };
+  } catch {
+    return { entities: [], tiles: [], decals: [] };
+  }
+}
+
+function Ss14LogoMark() {
+  return (
+    <svg viewBox="0 0 24 24" fill="none" className="w-5 h-5 shrink-0" aria-hidden="true">
+      <rect x="3" y="3" width="18" height="18" rx="3" stroke="currentColor" strokeWidth="1.75" />
+      <path d="M12 3v18M3 12h18" stroke="#a88b5e" strokeWidth="1.35" strokeOpacity="0.85" />
+      <rect x="9" y="9" width="6" height="6" rx="1" fill="#e6b812" />
+    </svg>
+  );
+}
+
+export default function App() {
+  const [index, setIndex] = useState<SS14IndexPayload | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
+  const [reloading, setReloading] = useState(false);
+  const [needsSetup, setNeedsSetup] = useState(false);
+  const [showSettings, setShowSettings] = useState(false);
+  const [ss14Config, setSs14Config] = useState<{ ss14Root: string; locale: string; availableLocales: string[] }>({
+    ss14Root: '',
+    locale: 'en-US',
+    availableLocales: [],
+  });
+  const [uiLang, setUiLang] = useState<UiLang>(() => {
+    try {
+      const saved = localStorage.getItem('ss14-mapper-ui-lang');
+      if (saved === 'ru' || saved === 'en') return saved;
+    } catch {
+      // ignore
+    }
+    return typeof navigator !== 'undefined' && navigator.language.toLowerCase().startsWith('ru') ? 'ru' : 'en';
+  });
+  useEffect(() => {
+    try {
+      localStorage.setItem('ss14-mapper-ui-lang', uiLang);
+    } catch {
+      // ignore
+    }
+    document.documentElement.lang = uiLang;
+    document.title = uiLang === 'ru' ? 'SS14 Маппер' : 'SS14 Mapper';
+  }, [uiLang]);
+  const t = getMessages(uiLang);
+
+  // Floating windows (F5 / F6 / F8 / F9)
+  const [showF5, setShowF5] = useState(true);
+  const [showF6, setShowF6] = useState(false);
+  const [showF8, setShowF8] = useState(false);
+  const [showF9, setShowF9] = useState(false);
+  const [f5Z, setF5Z] = useState(30);
+  const [f6Z, setF6Z] = useState(29);
+  const [f8Z, setF8Z] = useState(28);
+  const [f9Z, setF9Z] = useState(27);
+  const nextZRef = useRef(31);
+
+  // Favorites (persisted in localStorage)
+  const [favEntities, setFavEntities] = useState<Set<string>>(() => new Set(loadFavs().entities));
+  const [favTiles, setFavTiles] = useState<Set<string>>(() => new Set(loadFavs().tiles));
+  const [favDecals, setFavDecals] = useState<Set<string>>(() => new Set(loadFavs().decals));
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(
+        FAVS_STORAGE_KEY,
+        JSON.stringify({
+          entities: Array.from(favEntities),
+          tiles: Array.from(favTiles),
+          decals: Array.from(favDecals),
+        })
+      );
+    } catch {
+      // ignore storage quota errors
+    }
+  }, [favEntities, favTiles, favDecals]);
+
+  // F9 Mapping Tools state
+  const [toolsTab, setToolsTab] = useState<ToolPanelTab>('shapes');
+  const [shapeKind, setShapeKind] = useState<ShapeKind>('rect-fill');
+  const [shapeTarget, setShapeTarget] = useState<'tile' | 'entity' | 'decal'>('tile');
+  const [tileNoiseItems, setTileNoiseItems] = useState<NoiseTileItem[]>([]);
+  const [tileNoiseDensity, setTileNoiseDensity] = useState(100);
+  const [tileNoiseSeed, setTileNoiseSeed] = useState(42);
+  const [decalNoiseItems, setDecalNoiseItems] = useState<NoiseDecalItem[]>([]);
+  const [decalNoiseDensity, setDecalNoiseDensity] = useState(35);
+  const [decalNoiseSeed, setDecalNoiseSeed] = useState(108);
+  const [decalNoiseRotMode, setDecalNoiseRotMode] = useState<'fixed' | 'cardinal' | 'free'>('cardinal');
+  const [selectionRect, setSelectionRect] = useState<{ x0: number; y0: number; x1: number; y1: number } | null>(null);
+  const [clipboard, setClipboard] = useState<ClipboardData | null>(null);
+  const [copiedComp, setCopiedComp] = useState<CopiedComponentData | null>(null);
+  const [compApplyMask, setCompApplyMask] = useState<CompApplyMask>({
+    rotation: true,
+    color: true,
+    layerOrZ: true,
+    cleanable: true,
+  });
+  const [layers, setLayers] = useState<LayerVisibility>(DEFAULT_LAYERS);
+  const [clearConfirm, setClearConfirm] = useState(false);
+  const [savedNotice, setSavedNotice] = useState(false);
+  const [mapIOMode, setMapIOMode] = useState<'export' | 'import' | null>(null);
+  const mapRestoredRef = useRef(false);
+  const saveTimerRef = useRef<number | null>(null);
+  const worldVersionRef = useRef(1);
+
+  // Multi-grid management (saved in localStorage + SS14 .yml `grids:`!)
+  const defaultGrid: SerializedGridData = {
+    uid: 2,
+    name: 'grid-main',
+    offsetX: 0,
+    offsetY: 0,
+    isShuttle: false,
+    hasAtmos: true,
+    visible: true,
+    tiles: new Map(),
+    decals: [],
+    entities: [],
+  };
+  const gridsListRef = useRef<SerializedGridData[]>([defaultGrid]);
+  const [activeGridUid, setActiveGridUid] = useState<number>(2);
+  const activeGridUidRef = useRef<number>(2);
+  activeGridUidRef.current = activeGridUid;
+  const [gridsSummary, setGridsSummary] = useState<Array<MapGridMeta & { tileCount: number; decalCount: number; entityCount: number }>>([
+    { uid: 2, name: 'grid-main', offsetX: 0, offsetY: 0, isShuttle: false, hasAtmos: true, visible: true, tileCount: 0, decalCount: 0, entityCount: 0 },
+  ]);
+
+  const shapeDragRef = useRef<{ x0: number; y0: number; x1: number; y1: number; kind: ShapeKind; target: 'tile' | 'entity' | 'decal' } | null>(null);
+  const noiseDragRectRef = useRef<{ x0: number; y0: number; x1: number; y1: number } | null>(null);
+  const selectingRef = useRef(false);
+  const selectionRectRef = useRef<{ x0: number; y0: number; x1: number; y1: number } | null>(null);
+
+  // Active tool & selections
+  const [activeTool, setActiveTool] = useState<ActiveTool>('none');
+  const [selectedEntity, setSelectedEntity] = useState<EntityProto | null>(null);
+  const [selectedTile, setSelectedTile] = useState<TileProto | null>(null);
+  const [selectedDecal, setSelectedDecal] = useState<DecalProto | null>(null);
+  const [decalColor, setDecalColor] = useState('#EFB34196'); // SS14 Engineering stripe default
+  const [decalUseColor, setDecalUseColor] = useState(true);
+  const [decalSnap, setDecalSnap] = useState(true);
+  const [decalAngle, setDecalAngle] = useState(0);
+  const [decalZIndex, setDecalZIndex] = useState(0);
+  const [decalCleanable, setDecalCleanable] = useState(false);
+  const [replaceMode, setReplaceMode] = useState(true);
+  const [placementMode, setPlacementMode] = useState<PlacementModeOption>('Default');
+  const [pipeColor, setPipeColor] = useState('#4479CC'); // SS14 Distribution blue default
+  const [pipeLayer, setPipeLayer] = useState<0 | 1 | 2>(0);
+  const [pipeAutoShape, setPipeAutoShape] = useState(true);
+  const [rotation, setRotation] = useState(0); // 0=South, 1=West, 2=North, 3=East
+  const [tileBrushSize, setTileBrushSize] = useState(1);
+  const [showGrid, setShowGrid] = useState(true);
+  const [showSubfloor, setShowSubfloor] = useState(false);
+
+  // HUD readouts
+  const [cursorCoords, setCursorCoords] = useState<{ x: number; y: number }>({ x: 0, y: 0 });
+  const [zoomPercent, setZoomPercent] = useState(150);
+  const [counts, setCounts] = useState({ tiles: 0, decals: 0, entities: 0 });
+  const [historySizes, setHistorySizes] = useState({ undo: 0, redo: 0 });
+
+  // World state in refs for zero-lag 60fps canvas rendering
+  const canvasRef = useRef<HTMLCanvasElement>(null);
+  const camRef = useRef<CameraState>({ x: 0, y: 0, zoom: 1.5 });
+  const parallaxRef = useRef(new SS14ParallaxRenderer());
+  const tilesRef = useRef<Map<string, PlacedTile>>(new Map());
+  const decalsRef = useRef<PlacedDecal[]>([]);
+  const entitiesRef = useRef<PlacedEntity[]>([]);
+  const entityByTileRef = useRef<Map<string, PlacedEntity[]>>(new Map());
+  const nextUidRef = useRef(1);
+  const nextDecalUidRef = useRef(1);
+  const hoverRef = useRef<HoverState>({
+    worldX: 0,
+    worldY: 0,
+    tileX: 0,
+    tileY: 0,
+    placeX: 0,
+    placeY: 0,
+    inside: false,
+  });
+  const hoveredEntityUidRef = useRef<number | null>(null);
+  const hoveredDecalUidRef = useRef<number | null>(null);
+
+  const undoStackRef = useRef<HistoryEntry[]>([]);
+  const redoStackRef = useRef<HistoryEntry[]>([]);
+  const activeStrokeOpsRef = useRef<HistoryEntry[] | null>(null);
+  const spaceDownRef = useRef(false);
+  const keysDownRef = useRef<Set<string>>(new Set());
+  const pointerStateRef = useRef<{
+    panning: boolean;
+    painting: boolean;
+    erasing: boolean;
+    lastX: number;
+    lastY: number;
+    lastTileKey: string;
+  }>({
+    panning: false,
+    painting: false,
+    erasing: false,
+    lastX: 0,
+    lastY: 0,
+    lastTileKey: '',
+  });
+  const rafRef = useRef<number | null>(null);
+
+  // Lookup maps
+  const tileProtoMap = useMemo(() => {
+    const m = new Map<string, TileProto>();
+    if (index) {
+      for (const t of index.tiles) m.set(t.id, t);
+    }
+    return m;
+  }, [index]);
+
+  const entityProtoMap = useMemo(() => {
+    const m = new Map<string, EntityProto>();
+    if (index) {
+      for (const e of index.entities) m.set(e.id, e);
+    }
+    return m;
+  }, [index]);
+
+  const decalProtoMap = useMemo(() => {
+    const m = new Map<string, DecalProto>();
+    if (index) {
+      for (const d of index.decals) m.set(d.id, d);
+    }
+    return m;
+  }, [index]);
+
+  // Keep latest state accessible in RAF / pointer handlers
+  const stateRef = useRef({
+    activeTool,
+    selectedEntity,
+    selectedTile,
+    selectedDecal,
+    decalColor,
+    decalUseColor,
+    decalSnap,
+    decalAngle,
+    decalZIndex,
+    decalCleanable,
+    replaceMode,
+    placementMode,
+    pipeColor,
+    pipeLayer,
+    pipeAutoShape,
+    rotation,
+    tileBrushSize,
+    showGrid,
+    showSubfloor,
+    tileProtoMap,
+    entityProtoMap,
+    decalProtoMap,
+    shapeKind,
+    shapeTarget,
+    tileNoiseItems,
+    tileNoiseDensity,
+    tileNoiseSeed,
+    decalNoiseItems,
+    decalNoiseDensity,
+    decalNoiseSeed,
+    decalNoiseRotMode,
+    clipboard,
+    copiedComp,
+    compApplyMask,
+    layers,
+  });
+  stateRef.current = {
+    activeTool,
+    selectedEntity,
+    selectedTile,
+    selectedDecal,
+    decalColor,
+    decalUseColor,
+    decalSnap,
+    decalAngle,
+    decalZIndex,
+    decalCleanable,
+    replaceMode,
+    placementMode,
+    pipeColor,
+    pipeLayer,
+    pipeAutoShape,
+    rotation,
+    tileBrushSize,
+    showGrid,
+    showSubfloor,
+    tileProtoMap,
+    entityProtoMap,
+    decalProtoMap,
+    shapeKind,
+    shapeTarget,
+    tileNoiseItems,
+    tileNoiseDensity,
+    tileNoiseSeed,
+    decalNoiseItems,
+    decalNoiseDensity,
+    decalNoiseSeed,
+    decalNoiseRotMode,
+    clipboard,
+    copiedComp,
+    compApplyMask,
+    layers,
+  };
+
+  // Spatial bucket helpers
+  const indexEntityIntoTile = useCallback((ent: PlacedEntity) => {
+    const k = tileKey(Math.round(ent.x), Math.round(ent.y));
+    let list = entityByTileRef.current.get(k);
+    if (!list) {
+      list = [];
+      entityByTileRef.current.set(k, list);
+    }
+    list.push(ent);
+  }, []);
+
+  const unindexEntityFromTile = useCallback((ent: PlacedEntity) => {
+    const k = tileKey(Math.round(ent.x), Math.round(ent.y));
+    const list = entityByTileRef.current.get(k);
+    if (!list) return;
+    const idx = list.findIndex((x) => x.uid === ent.uid);
+    if (idx >= 0) list.splice(idx, 1);
+    if (list.length === 0) entityByTileRef.current.delete(k);
+  }, []);
+
+  const flushActiveGridToList = useCallback(() => {
+    const active = gridsListRef.current.find((g) => g.uid === activeGridUidRef.current);
+    if (active) {
+      active.tiles = tilesRef.current;
+      active.decals = decalsRef.current;
+      active.entities = entitiesRef.current;
+    }
+  }, []);
+
+  const refreshGridsSummary = useCallback(() => {
+    flushActiveGridToList();
+    setGridsSummary(
+      gridsListRef.current.map((g) => ({
+        uid: g.uid,
+        name: g.name,
+        offsetX: g.offsetX,
+        offsetY: g.offsetY,
+        isShuttle: g.isShuttle,
+        hasAtmos: g.hasAtmos,
+        visible: g.visible,
+        tileCount: g.tiles.size,
+        decalCount: g.decals.length,
+        entityCount: g.entities.length,
+      }))
+    );
+  }, [flushActiveGridToList]);
+
+  const rebuildEntitySpatialIndex = useCallback(() => {
+    entityByTileRef.current.clear();
+    for (const ent of entitiesRef.current) {
+      const k = tileKey(Math.round(ent.x), Math.round(ent.y));
+      let list = entityByTileRef.current.get(k);
+      if (!list) {
+        list = [];
+        entityByTileRef.current.set(k, list);
+      }
+      list.push(ent);
+    }
+  }, []);
+
+  const scheduleSaveMap = useCallback(() => {
+    if (!mapRestoredRef.current) return;
+    if (saveTimerRef.current !== null) window.clearTimeout(saveTimerRef.current);
+    const runSave = () => {
+      saveTimerRef.current = null;
+      try {
+        flushActiveGridToList();
+        const payload = {
+          v: 2,
+          activeGridUid: activeGridUidRef.current,
+          grids: gridsListRef.current.map((g) => ({
+            uid: g.uid,
+            name: g.name,
+            offsetX: g.offsetX,
+            offsetY: g.offsetY,
+            isShuttle: g.isShuttle,
+            hasAtmos: g.hasAtmos,
+            visible: g.visible,
+            tiles: Array.from(g.tiles.entries()),
+            decals: g.decals,
+            entities: g.entities,
+          })),
+          nextUid: nextUidRef.current,
+          nextDecalUid: nextDecalUidRef.current,
+        };
+        localStorage.setItem(MAP_STORAGE_KEY, JSON.stringify(payload));
+        setSavedNotice(true);
+      } catch {
+        // ignore quota errors
+      }
+    };
+    saveTimerRef.current = window.setTimeout(() => {
+      const ric = (window as any).requestIdleCallback;
+      if (typeof ric === 'function') ric(runSave, { timeout: 1500 });
+      else runSave();
+    }, 1200);
+  }, [flushActiveGridToList]);
+
+  const syncCountsAndHistory = useCallback(() => {
+    worldVersionRef.current += 1;
+    setCounts({
+      tiles: tilesRef.current.size,
+      decals: decalsRef.current.length,
+      entities: entitiesRef.current.length,
+    });
+    setHistorySizes({ undo: undoStackRef.current.length, redo: redoStackRef.current.length });
+    refreshGridsSummary();
+    scheduleSaveMap();
+  }, [refreshGridsSummary, scheduleSaveMap]);
+
+  const scheduleRender = useCallback(() => {
+    if (rafRef.current !== null) return;
+    rafRef.current = requestAnimationFrame(() => {
+      rafRef.current = null;
+      const canvas = canvasRef.current;
+      if (!canvas) return;
+      const ctx = canvas.getContext('2d');
+      if (!ctx) return;
+
+      const dpr = Math.min(window.devicePixelRatio || 1, 2);
+      const cssW = canvas.clientWidth;
+      const cssH = canvas.clientHeight;
+      if (canvas.width !== Math.floor(cssW * dpr) || canvas.height !== Math.floor(cssH * dpr)) {
+        canvas.width = Math.floor(cssW * dpr);
+        canvas.height = Math.floor(cssH * dpr);
+      }
+
+      ctx.save();
+      ctx.scale(dpr, dpr);
+      const s = stateRef.current;
+      renderMapperCanvas(
+        ctx,
+        cssW,
+        cssH,
+        camRef.current,
+        parallaxRef.current,
+        tilesRef.current,
+        s.tileProtoMap,
+        decalsRef.current,
+        s.decalProtoMap,
+        entitiesRef.current,
+        entityByTileRef.current,
+        s.entityProtoMap,
+        hoverRef.current,
+        {
+          showGrid: s.showGrid,
+          showSubfloor: s.showSubfloor,
+          activeTool: s.activeTool,
+          selectedEntity: s.selectedEntity,
+          selectedTile: s.selectedTile,
+          selectedDecal: s.selectedDecal,
+          decalColor: s.decalColor,
+          decalUseColor: s.decalUseColor,
+          decalAngle: s.decalAngle,
+          decalSnap: s.decalSnap,
+          rotation: s.rotation,
+          pipeColor: s.pipeColor,
+          tileBrushSize: s.tileBrushSize,
+          hoveredEntityUid: hoveredEntityUidRef.current,
+          hoveredDecalUid: hoveredDecalUidRef.current,
+          selectionRect: selectionRectRef.current,
+          shapeDrag: shapeDragRef.current,
+          noiseDragRect: noiseDragRectRef.current,
+          clipboard: s.clipboard,
+          layers: s.layers,
+          otherGrids: gridsListRef.current.filter((g) => g.uid !== activeGridUidRef.current),
+          activeGridOffset: (() => {
+            const ag = gridsListRef.current.find((g) => g.uid === activeGridUidRef.current);
+            return ag ? { x: ag.offsetX, y: ag.offsetY } : { x: 0, y: 0 };
+          })(),
+          worldVersion: worldVersionRef.current,
+        }
+      );
+      ctx.restore();
+    });
+  }, []);
+
+  const handleClearMap = useCallback(() => {
+    if (!clearConfirm) {
+      setClearConfirm(true);
+      window.setTimeout(() => setClearConfirm(false), 3000);
+      return;
+    }
+    setClearConfirm(false);
+    tilesRef.current.clear();
+    decalsRef.current = [];
+    entitiesRef.current = [];
+    entityByTileRef.current.clear();
+    gridsListRef.current = [
+      {
+        uid: 2,
+        name: 'grid-main',
+        offsetX: 0,
+        offsetY: 0,
+        isShuttle: false,
+        hasAtmos: true,
+        visible: true,
+        tiles: tilesRef.current,
+        decals: decalsRef.current,
+        entities: entitiesRef.current,
+      },
+    ];
+    setActiveGridUid(2);
+    activeGridUidRef.current = 2;
+    refreshGridsSummary();
+    undoStackRef.current = [];
+    redoStackRef.current = [];
+    setSelectionRect(null);
+    setSavedNotice(false);
+    try {
+      localStorage.removeItem(MAP_STORAGE_KEY);
+    } catch {
+      // ignore
+    }
+    setCounts({ tiles: 0, decals: 0, entities: 0 });
+    setHistorySizes({ undo: 0, redo: 0 });
+    worldVersionRef.current += 1;
+    scheduleRender();
+  }, [clearConfirm, refreshGridsSummary, scheduleRender]);
+
+  const handleSelectGrid = useCallback(
+    (uid: number) => {
+      if (uid === activeGridUidRef.current) return;
+      flushActiveGridToList();
+      const target = gridsListRef.current.find((g) => g.uid === uid);
+      if (!target) return;
+      activeGridUidRef.current = uid;
+      setActiveGridUid(uid);
+      tilesRef.current = target.tiles;
+      decalsRef.current = target.decals;
+      entitiesRef.current = target.entities;
+      rebuildEntitySpatialIndex();
+      undoStackRef.current = [];
+      redoStackRef.current = [];
+      setSelectionRect(null);
+      setCounts({
+        tiles: tilesRef.current.size,
+        decals: decalsRef.current.length,
+        entities: entitiesRef.current.length,
+      });
+      setHistorySizes({ undo: 0, redo: 0 });
+      refreshGridsSummary();
+      worldVersionRef.current += 1;
+      scheduleRender();
+    },
+    [flushActiveGridToList, rebuildEntitySpatialIndex, refreshGridsSummary, scheduleRender]
+  );
+
+  const handleAddGrid = useCallback(() => {
+    flushActiveGridToList();
+    const maxUid = gridsListRef.current.reduce((m, g) => Math.max(m, g.uid), 1);
+    const newUid = maxUid + 1;
+    const newGrid: SerializedGridData = {
+      uid: newUid,
+      name: `grid-${newUid}`,
+      offsetX: 0,
+      offsetY: 0,
+      isShuttle: false,
+      hasAtmos: true,
+      visible: true,
+      tiles: new Map(),
+      decals: [],
+      entities: [],
+    };
+    gridsListRef.current.push(newGrid);
+    handleSelectGrid(newUid);
+    scheduleSaveMap();
+  }, [flushActiveGridToList, handleSelectGrid, scheduleSaveMap]);
+
+  const handleAutoSplitGrids = useCallback(() => {
+    flushActiveGridToList();
+    const prevActive = gridsListRef.current.find((g) => g.uid === activeGridUidRef.current);
+    const prevOffX = prevActive?.offsetX ?? 0;
+    const prevOffY = prevActive?.offsetY ?? 0;
+    const split = splitGridIntoConnectedIslands(gridsListRef.current, stateRef.current.tileProtoMap);
+    if (split.length === 0) return;
+    gridsListRef.current = split;
+    const first = split[0];
+    activeGridUidRef.current = first.uid;
+    setActiveGridUid(first.uid);
+    tilesRef.current = first.tiles;
+    decalsRef.current = first.decals;
+    entitiesRef.current = first.entities;
+    rebuildEntitySpatialIndex();
+    // Adjust camera by delta offset so view stays locked on the same world position!
+    camRef.current.x -= first.offsetX - prevOffX;
+    camRef.current.y -= first.offsetY - prevOffY;
+    setCounts({
+      tiles: first.tiles.size,
+      decals: first.decals.length,
+      entities: first.entities.length,
+    });
+    refreshGridsSummary();
+    worldVersionRef.current += 1;
+    scheduleSaveMap();
+    scheduleRender();
+  }, [flushActiveGridToList, rebuildEntitySpatialIndex, refreshGridsSummary, scheduleSaveMap, scheduleRender]);
+
+  const handleUpdateGrid = useCallback(
+    (uid: number, patch: Partial<MapGridMeta>) => {
+      const g = gridsListRef.current.find((x) => x.uid === uid);
+      if (!g) return;
+      Object.assign(g, patch);
+      refreshGridsSummary();
+      worldVersionRef.current += 1;
+      scheduleSaveMap();
+      scheduleRender();
+    },
+    [refreshGridsSummary, scheduleSaveMap, scheduleRender]
+  );
+
+  const handleDeleteGrid = useCallback(
+    (uid: number) => {
+      if (gridsListRef.current.length <= 1) return;
+      flushActiveGridToList();
+      gridsListRef.current = gridsListRef.current.filter((g) => g.uid !== uid);
+      if (activeGridUidRef.current === uid) {
+        const next = gridsListRef.current[0];
+        activeGridUidRef.current = next.uid;
+        setActiveGridUid(next.uid);
+        tilesRef.current = next.tiles;
+        decalsRef.current = next.decals;
+        entitiesRef.current = next.entities;
+        rebuildEntitySpatialIndex();
+      }
+      refreshGridsSummary();
+      worldVersionRef.current += 1;
+      scheduleSaveMap();
+      scheduleRender();
+    },
+    [flushActiveGridToList, rebuildEntitySpatialIndex, refreshGridsSummary, scheduleSaveMap, scheduleRender]
+  );
+
+  const handleImportMapComplete = useCallback(
+    (result: ImportResult) => {
+      if (result.grids.length === 0) return;
+      gridsListRef.current = result.grids;
+      const first = result.grids[0];
+      activeGridUidRef.current = first.uid;
+      setActiveGridUid(first.uid);
+      tilesRef.current = first.tiles;
+      decalsRef.current = first.decals;
+      entitiesRef.current = first.entities;
+      rebuildEntitySpatialIndex();
+
+      // Ensure unique next UIDs
+      let maxE = 1;
+      let maxD = 1;
+      for (const g of result.grids) {
+        for (const e of g.entities) if (e.uid >= maxE) maxE = e.uid + 1;
+        for (const d of g.decals) if (d.uid >= maxD) maxD = d.uid + 1;
+      }
+      nextUidRef.current = maxE;
+      nextDecalUidRef.current = maxD;
+
+      undoStackRef.current = [];
+      redoStackRef.current = [];
+      setSelectionRect(null);
+
+      // Center camera on first grid's bounds
+      let sumX = 0;
+      let sumY = 0;
+      let cnt = 0;
+      for (const k of first.tiles.keys()) {
+        const [tx, ty] = k.split(',').map(Number);
+        if (Number.isFinite(tx) && Number.isFinite(ty)) {
+          sumX += tx;
+          sumY += ty;
+          cnt++;
+        }
+      }
+      if (cnt === 0) {
+        for (const e of first.entities) {
+          sumX += e.x;
+          sumY += e.y;
+          cnt++;
+        }
+      }
+      if (cnt > 0) {
+        camRef.current.x = sumX / cnt;
+        camRef.current.y = sumY / cnt;
+      }
+
+      setCounts({
+        tiles: first.tiles.size,
+        decals: first.decals.length,
+        entities: first.entities.length,
+      });
+      setHistorySizes({ undo: 0, redo: 0 });
+      refreshGridsSummary();
+      worldVersionRef.current += 1;
+      scheduleSaveMap();
+      scheduleRender();
+    },
+    [rebuildEntitySpatialIndex, refreshGridsSummary, scheduleSaveMap, scheduleRender]
+  );
+
+  // Load SS14 index directly from backend plugin reading configured SS14 repository
+  const loadIndex = useCallback(
+    async (forceReload = false) => {
+      try {
+        if (forceReload) setReloading(true);
+        else setLoading(true);
+        setError(null);
+
+        const cfgRes = await fetch('/api/config');
+        if (cfgRes.ok) {
+          const cfg = await cfgRes.json();
+          setSs14Config({
+            ss14Root: cfg.ss14Root || '',
+            locale: cfg.locale || 'en-US',
+            availableLocales: Array.isArray(cfg.availableLocales) ? cfg.availableLocales : [],
+          });
+          if (!cfg.configured) {
+            setNeedsSetup(true);
+            setLoading(false);
+            setReloading(false);
+            return;
+          }
+          setNeedsSetup(false);
+          if (cfg.locale) {
+            setUiLang((prev) => {
+              const saved = localStorage.getItem('ss14-mapper-ui-lang');
+              return saved === 'ru' || saved === 'en' ? prev : localeToUiLang(cfg.locale);
+            });
+          }
+        }
+
+        if (forceReload) {
+          const r = await fetch('/api/reload');
+          if (r.status === 412) {
+            setNeedsSetup(true);
+            return;
+          }
+          if (!r.ok) throw new Error(`HTTP ${r.status}`);
+        }
+        const res = await fetch('/api/index');
+        if (res.status === 412) {
+          setNeedsSetup(true);
+          return;
+        }
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const payload = (await res.json()) as SS14IndexPayload;
+        parallaxRef.current.init(payload.parallax);
+        setIndex(payload);
+
+        // Preselect Steel Floor only if nothing selected yet
+        setSelectedTile((prev) => prev ?? payload.tiles.find((t) => t.id === 'FloorSteel') ?? payload.tiles.find((t) => t.id === 'Plating') ?? payload.tiles[0] ?? null);
+
+        // Restore autosaved map once after initial load (supports both v1 single-grid and v2 multi-grid!)
+        if (!mapRestoredRef.current) {
+          mapRestoredRef.current = true;
+          try {
+            const raw = localStorage.getItem(MAP_STORAGE_KEY);
+            if (raw) {
+              const saved = JSON.parse(raw);
+              if (saved?.v === 2 && Array.isArray(saved.grids) && saved.grids.length > 0) {
+                const restored: SerializedGridData[] = saved.grids.map((g: any) => ({
+                  uid: Number(g.uid) || 2,
+                  name: typeof g.name === 'string' ? g.name : 'grid',
+                  offsetX: Number(g.offsetX) || 0,
+                  offsetY: Number(g.offsetY) || 0,
+                  isShuttle: Boolean(g.isShuttle),
+                  hasAtmos: g.hasAtmos !== false,
+                  visible: g.visible !== false,
+                  tiles: new Map(Array.isArray(g.tiles) ? g.tiles : []),
+                  decals: Array.isArray(g.decals) ? g.decals : [],
+                  entities: Array.isArray(g.entities) ? g.entities : [],
+                }));
+                gridsListRef.current = restored;
+                const active = restored.find((g) => g.uid === Number(saved.activeGridUid)) ?? restored[0];
+                activeGridUidRef.current = active.uid;
+                setActiveGridUid(active.uid);
+                tilesRef.current = active.tiles;
+                decalsRef.current = active.decals;
+                entitiesRef.current = active.entities;
+                rebuildEntitySpatialIndex();
+                nextUidRef.current = Number(saved.nextUid) || entitiesRef.current.length + 1;
+                nextDecalUidRef.current = Number(saved.nextDecalUid) || decalsRef.current.length + 1;
+                setCounts({ tiles: active.tiles.size, decals: active.decals.length, entities: active.entities.length });
+                refreshGridsSummary();
+                worldVersionRef.current += 1;
+                if (active.tiles.size || active.decals.length || active.entities.length) setSavedNotice(true);
+              } else if (saved?.v === 1 && Array.isArray(saved.tiles)) {
+                tilesRef.current = new Map(saved.tiles);
+                decalsRef.current = Array.isArray(saved.decals) ? saved.decals : [];
+                entitiesRef.current = Array.isArray(saved.entities) ? saved.entities : [];
+                gridsListRef.current[0].tiles = tilesRef.current;
+                gridsListRef.current[0].decals = decalsRef.current;
+                gridsListRef.current[0].entities = entitiesRef.current;
+                rebuildEntitySpatialIndex();
+                nextUidRef.current = Number(saved.nextUid) || entitiesRef.current.length + 1;
+                nextDecalUidRef.current = Number(saved.nextDecalUid) || decalsRef.current.length + 1;
+                setCounts({ tiles: tilesRef.current.size, decals: decalsRef.current.length, entities: entitiesRef.current.length });
+                refreshGridsSummary();
+                if (tilesRef.current.size || decalsRef.current.length || entitiesRef.current.length) setSavedNotice(true);
+              }
+            }
+          } catch {
+            // ignore corrupted localStorage
+          }
+        }
+        scheduleRender();
+      } catch (err: any) {
+        setError(String(err?.message ?? err));
+      } finally {
+        setLoading(false);
+        setReloading(false);
+      }
+    },
+    [scheduleRender]
+  );
+
+  useEffect(() => {
+    loadIndex(false);
+  }, [loadIndex]);
+
+  // Re-render whenever any texture or RSI meta finishes loading
+  useEffect(() => {
+    const unsub = spriteCache.onAssetLoaded(scheduleRender);
+    return unsub;
+  }, [scheduleRender]);
+
+  useEffect(() => {
+    selectionRectRef.current = selectionRect;
+    scheduleRender();
+  }, [activeTool, selectedEntity, selectedTile, selectedDecal, decalColor, decalUseColor, decalAngle, decalSnap, pipeColor, pipeLayer, rotation, tileBrushSize, showGrid, showSubfloor, selectionRect, clipboard, layers, scheduleRender]);
+
+  // Smooth WASD / Arrow panning loop
+  useEffect(() => {
+    let animId = 0;
+    let lastTime = performance.now();
+    const tick = (now: number) => {
+      const dt = Math.min(0.05, (now - lastTime) / 1000);
+      lastTime = now;
+      const keys = keysDownRef.current;
+      let vx = 0;
+      let vy = 0;
+      if (keys.has('KeyA') || keys.has('ArrowLeft')) vx -= 1;
+      if (keys.has('KeyD') || keys.has('ArrowRight')) vx += 1;
+      if (keys.has('KeyW') || keys.has('ArrowUp')) vy += 1;
+      if (keys.has('KeyS') || keys.has('ArrowDown')) vy -= 1;
+      if (vx !== 0 || vy !== 0) {
+        const speed = 14 / Math.max(0.4, camRef.current.zoom);
+        camRef.current.x += vx * speed * dt;
+        camRef.current.y += vy * speed * dt;
+        scheduleRender();
+      }
+      animId = requestAnimationFrame(tick);
+    };
+    animId = requestAnimationFrame(tick);
+    return () => cancelAnimationFrame(animId);
+  }, [scheduleRender]);
+
+  useEffect(() => {
+    const onResize = () => scheduleRender();
+    window.addEventListener('resize', onResize);
+    return () => window.removeEventListener('resize', onResize);
+  }, [scheduleRender]);
+
+  // Coordinate conversions
+  const computeHover = useCallback((clientX: number, clientY: number) => {
+    const canvas = canvasRef.current;
+    if (!canvas) return hoverRef.current;
+    const rect = canvas.getBoundingClientRect();
+    const sx = clientX - rect.left;
+    const sy = clientY - rect.top;
+    const tilePx = 32 * camRef.current.zoom;
+    const worldX = camRef.current.x + (sx - rect.width / 2) / tilePx;
+    const worldY = camRef.current.y - (sy - rect.height / 2) / tilePx;
+    const tileX = Math.floor(worldX + 0.5);
+    const tileY = Math.floor(worldY + 0.5);
+
+    const s = stateRef.current;
+    let effMode = s.placementMode;
+    if (effMode === 'Default') {
+      const pm = s.selectedEntity?.placementMode;
+      if (pm === 'SnapgridBorder') effMode = 'SnapgridBorder';
+      else if (pm === 'Free' || pm === 'PlaceFree') effMode = 'Free';
+      else effMode = 'SnapgridCenter';
+    }
+
+    let placeX = tileX;
+    let placeY = tileY;
+    if (effMode === 'SnapgridBorder') {
+      placeX = Math.floor(worldX) + 0.5;
+      placeY = Math.floor(worldY) + 0.5;
+    } else if (effMode === 'Free') {
+      placeX = Math.round(worldX * 32) / 32;
+      placeY = Math.round(worldY * 32) / 32;
+    }
+
+    hoverRef.current = { worldX, worldY, tileX, tileY, placeX, placeY, inside: true };
+
+    // Determine topmost hovered entity for Pick / EraseEntity highlight
+    const tileEnts = entityByTileRef.current.get(tileKey(tileX, tileY));
+    if (tileEnts && tileEnts.length > 0) {
+      let best = tileEnts[0];
+      let bestDepth = s.entityProtoMap.get(best.protoId)?.drawDepth ?? 0;
+      for (let i = 1; i < tileEnts.length; i++) {
+        const d = s.entityProtoMap.get(tileEnts[i].protoId)?.drawDepth ?? 0;
+        if (d > bestDepth || (d === bestDepth && tileEnts[i].uid > best.uid)) {
+          best = tileEnts[i];
+          bestDepth = d;
+        }
+      }
+      hoveredEntityUidRef.current = best.uid;
+    } else {
+      hoveredEntityUidRef.current = null;
+    }
+
+    // Only scan decals on hover when using decal-inspecting tools (saves O(N) per mousemove on huge maps!)
+    if (s.activeTool === 'erase-decal' || s.activeTool === 'pick' || s.activeTool === 'comp-copy' || s.activeTool === 'comp-apply') {
+      let bestDecal: PlacedDecal | null = null;
+      for (let i = 0; i < decalsRef.current.length; i++) {
+        const d = decalsRef.current[i];
+        if (Math.abs(d.x - worldX) <= 0.52 && Math.abs(d.y - worldY) <= 0.52) {
+          if (!bestDecal || d.zIndex > bestDecal.zIndex || (d.zIndex === bestDecal.zIndex && d.uid > bestDecal.uid)) {
+            bestDecal = d;
+          }
+        }
+      }
+      hoveredDecalUidRef.current = bestDecal ? bestDecal.uid : null;
+    } else {
+      hoveredDecalUidRef.current = null;
+    }
+
+    return hoverRef.current;
+  }, []);
+
+  // Mutation helpers with Undo history
+  const recordOp = useCallback((op: HistoryEntry) => {
+    if (activeStrokeOpsRef.current) {
+      activeStrokeOpsRef.current.push(op);
+    } else {
+      undoStackRef.current.push(op);
+      if (undoStackRef.current.length > 200) undoStackRef.current.shift();
+      redoStackRef.current = [];
+    }
+  }, []);
+
+  const commitStroke = useCallback(() => {
+    const ops = activeStrokeOpsRef.current;
+    activeStrokeOpsRef.current = null;
+    if (ops && ops.length > 0) {
+      undoStackRef.current.push(ops.length === 1 ? ops[0] : { kind: 'batch', ops });
+      if (undoStackRef.current.length > 200) undoStackRef.current.shift();
+      redoStackRef.current = [];
+      syncCountsAndHistory();
+    }
+  }, [syncCountsAndHistory]);
+
+  const applySingleOp = useCallback(
+    (op: HistoryEntry, direction: 'undo' | 'redo') => {
+      if (op.kind === 'tile') {
+        const target = direction === 'undo' ? op.prev : op.next;
+        if (target) tilesRef.current.set(op.key, target);
+        else tilesRef.current.delete(op.key);
+      } else if (op.kind === 'entity-add') {
+        if (direction === 'undo') {
+          const idx = entitiesRef.current.findIndex((e) => e.uid === op.ent.uid);
+          if (idx >= 0) {
+            const [rem] = entitiesRef.current.splice(idx, 1);
+            unindexEntityFromTile(rem);
+          }
+        } else {
+          if (!entitiesRef.current.some((e) => e.uid === op.ent.uid)) {
+            entitiesRef.current.push(op.ent);
+            indexEntityIntoTile(op.ent);
+          }
+        }
+      } else if (op.kind === 'entity-remove') {
+        if (direction === 'undo') {
+          if (!entitiesRef.current.some((e) => e.uid === op.ent.uid)) {
+            entitiesRef.current.push(op.ent);
+            indexEntityIntoTile(op.ent);
+          }
+        } else {
+          const idx = entitiesRef.current.findIndex((e) => e.uid === op.ent.uid);
+          if (idx >= 0) {
+            const [rem] = entitiesRef.current.splice(idx, 1);
+            unindexEntityFromTile(rem);
+          }
+        }
+      } else if (op.kind === 'entity-update') {
+        const ent = entitiesRef.current.find((e) => e.uid === op.uid);
+        if (ent) {
+          ent.protoId = direction === 'undo' ? op.prevProtoId : op.nextProtoId;
+          ent.rotation = direction === 'undo' ? op.prevRot : op.nextRot;
+          if (direction === 'undo' && op.prevColor !== undefined) ent.color = op.prevColor;
+          else if (direction === 'redo' && op.nextColor !== undefined) ent.color = op.nextColor;
+        }
+      } else if (op.kind === 'decal-update') {
+        const idx = decalsRef.current.findIndex((d) => d.uid === op.uid);
+        if (idx >= 0) {
+          decalsRef.current[idx] = direction === 'undo' ? { ...op.prev } : { ...op.next };
+        }
+      } else if (op.kind === 'decal-add') {
+        if (direction === 'undo') {
+          const idx = decalsRef.current.findIndex((d) => d.uid === op.dec.uid);
+          if (idx >= 0) decalsRef.current.splice(idx, 1);
+        } else if (!decalsRef.current.some((d) => d.uid === op.dec.uid)) {
+          decalsRef.current.push(op.dec);
+        }
+      } else if (op.kind === 'decal-remove') {
+        if (direction === 'undo') {
+          if (!decalsRef.current.some((d) => d.uid === op.dec.uid)) decalsRef.current.push(op.dec);
+        } else {
+          const idx = decalsRef.current.findIndex((d) => d.uid === op.dec.uid);
+          if (idx >= 0) decalsRef.current.splice(idx, 1);
+        }
+      } else if (op.kind === 'batch') {
+        if (direction === 'undo') {
+          for (let i = op.ops.length - 1; i >= 0; i--) applySingleOp(op.ops[i], 'undo');
+        } else {
+          for (let i = 0; i < op.ops.length; i++) applySingleOp(op.ops[i], 'redo');
+        }
+      }
+    },
+    [indexEntityIntoTile, unindexEntityFromTile]
+  );
+
+  const handleUndo = useCallback(() => {
+    const op = undoStackRef.current.pop();
+    if (!op) return;
+    applySingleOp(op, 'undo');
+    redoStackRef.current.push(op);
+    syncCountsAndHistory();
+    scheduleRender();
+  }, [applySingleOp, syncCountsAndHistory, scheduleRender]);
+
+  const handleRedo = useCallback(() => {
+    const op = redoStackRef.current.pop();
+    if (!op) return;
+    applySingleOp(op, 'redo');
+    undoStackRef.current.push(op);
+    syncCountsAndHistory();
+    scheduleRender();
+  }, [applySingleOp, syncCountsAndHistory, scheduleRender]);
+
+  const placeTileAt = useCallback(
+    (centerX: number, centerY: number, tileProto: TileProto | null) => {
+      const half = stateRef.current.tileBrushSize === 3 ? 1 : 0;
+      let changed = false;
+      for (let dy = -half; dy <= half; dy++) {
+        for (let dx = -half; dx <= half; dx++) {
+          const tx = centerX + dx;
+          const ty = centerY + dy;
+          const k = tileKey(tx, ty);
+          const prev = tilesRef.current.get(k);
+          if (!tileProto || tileProto.isSpace) {
+            if (!prev) continue;
+            tilesRef.current.delete(k);
+            recordOp({ kind: 'tile', key: k, prev, next: undefined });
+            changed = true;
+          } else {
+            if (prev && prev.id === tileProto.id) continue;
+            const next: PlacedTile = {
+              id: tileProto.id,
+              variant: hashTileVariant(tx, ty, tileProto.variants),
+            };
+            tilesRef.current.set(k, next);
+            recordOp({ kind: 'tile', key: k, prev, next });
+            changed = true;
+          }
+        }
+      }
+      if (changed) {
+        syncCountsAndHistory();
+        scheduleRender();
+      }
+    },
+    [recordOp, syncCountsAndHistory, scheduleRender]
+  );
+
+  const autoShapeBasicPipesAround = useCallback(
+    (cx: number, cy: number, layer: 0 | 1 | 2) => {
+      const s = stateRef.current;
+      const lookup = {
+        getEntitiesAtTile(tx: number, ty: number) {
+          return entityByTileRef.current.get(tileKey(tx, ty)) ?? [];
+        },
+        getProto(protoId: string) {
+          return s.entityProtoMap.get(protoId);
+        },
+      };
+      const offsets: Array<[number, number]> = [
+        [0, 0],
+        [0, 1],
+        [0, -1],
+        [1, 0],
+        [-1, 0],
+      ];
+      for (const [dx, dy] of offsets) {
+        const tx = cx + dx;
+        const ty = cy + dy;
+        const ents = entityByTileRef.current.get(tileKey(tx, ty));
+        if (!ents) continue;
+        for (const ent of ents) {
+          if (!isBasicGasPipeId(ent.protoId)) continue;
+          const ep = s.entityProtoMap.get(ent.protoId);
+          if ((ep?.pipeLayer ?? 0) !== layer) continue;
+          const mask = getNeighborPipesMask(tx, ty, layer, lookup);
+          if (mask === 0) continue; // keep standalone pipe as user placed it
+          const shape = maskToGasPipeShape(mask, layer);
+          if (!s.entityProtoMap.has(shape.protoId)) continue;
+          if (ent.protoId !== shape.protoId || ent.rotation !== shape.rotation) {
+            recordOp({
+              kind: 'entity-update',
+              uid: ent.uid,
+              prevProtoId: ent.protoId,
+              prevRot: ent.rotation,
+              nextProtoId: shape.protoId,
+              nextRot: shape.rotation,
+            });
+            ent.protoId = shape.protoId;
+            ent.rotation = shape.rotation;
+          }
+        }
+      }
+    },
+    [recordOp]
+  );
+
+  const removeTopEntityAt = useCallback(
+    (tx: number, ty: number) => {
+      const k = tileKey(tx, ty);
+      const list = entityByTileRef.current.get(k);
+      if (!list || list.length === 0) return false;
+      let best = list[0];
+      let bestDepth = stateRef.current.entityProtoMap.get(best.protoId)?.drawDepth ?? 0;
+      for (let i = 1; i < list.length; i++) {
+        const d = stateRef.current.entityProtoMap.get(list[i].protoId)?.drawDepth ?? 0;
+        if (d > bestDepth || (d === bestDepth && list[i].uid > best.uid)) {
+          best = list[i];
+          bestDepth = d;
+        }
+      }
+      const idx = entitiesRef.current.findIndex((e) => e.uid === best.uid);
+      if (idx >= 0) {
+        const [removed] = entitiesRef.current.splice(idx, 1);
+        unindexEntityFromTile(removed);
+        recordOp({ kind: 'entity-remove', ent: removed });
+        const remProto = stateRef.current.entityProtoMap.get(removed.protoId);
+        if (remProto?.isPipe && stateRef.current.pipeAutoShape) {
+          autoShapeBasicPipesAround(tx, ty, (remProto.pipeLayer ?? 0) as 0 | 1 | 2);
+        }
+        syncCountsAndHistory();
+        scheduleRender();
+        return true;
+      }
+      return false;
+    },
+    [recordOp, syncCountsAndHistory, unindexEntityFromTile, autoShapeBasicPipesAround, scheduleRender]
+  );
+
+  const placeEntityAt = useCallback(
+    (px: number, py: number, proto: EntityProto, isDrag = false) => {
+      const tx = Math.round(px);
+      const ty = Math.round(py);
+      const k = tileKey(tx, ty);
+      const existingAtTile = [...(entityByTileRef.current.get(k) ?? [])];
+      const s = stateRef.current;
+
+      // Apply selected pipe layer variant (Alt1 / Alt2) automatically if available
+      let targetProto = proto;
+      if (proto.isPipe && proto.pipeAltProtos) {
+        const altId = proto.pipeAltProtos[s.pipeLayer];
+        if (altId) {
+          const alt = s.entityProtoMap.get(altId);
+          if (alt) targetProto = alt;
+        }
+      }
+      const effPipeLayer: 0 | 1 | 2 = (targetProto.pipeLayer ?? 0) as 0 | 1 | 2;
+      const effColor = targetProto.isPipe ? s.pipeColor : undefined;
+
+      // Prevent stacking duplicate entity on exact same spot (or update pipe color if clicked)
+      const sameSpot = existingAtTile.find(
+        (e) =>
+          e.protoId === targetProto.id &&
+          Math.abs(e.x - px) < 0.05 &&
+          Math.abs(e.y - py) < 0.05
+      );
+      if (sameSpot) {
+        if (!isDrag && (sameSpot.rotation !== s.rotation || (effColor && sameSpot.color !== effColor))) {
+          sameSpot.rotation = s.rotation;
+          if (effColor) sameSpot.color = effColor;
+          scheduleRender();
+        }
+        return;
+      }
+
+      // SS14 PlacementReplacement (walls replace walls, cables replace same-voltage cables, pipes replace same-layer pipes!)
+      if (s.replaceMode) {
+        for (const other of existingAtTile) {
+          if (Math.abs(other.x - px) > 0.2 || Math.abs(other.y - py) > 0.2) continue;
+          const otherProto = s.entityProtoMap.get(other.protoId);
+          if (!otherProto) continue;
+          const sameReplKey = targetProto.replacementKey && otherProto.replacementKey === targetProto.replacementKey;
+          const sameCableGroup =
+            targetProto.cableVis?.nodeGroup && otherProto.cableVis?.nodeGroup === targetProto.cableVis.nodeGroup;
+          const samePipeLayer =
+            targetProto.isPipe &&
+            otherProto.isPipe &&
+            (otherProto.pipeLayer ?? 0) === effPipeLayer;
+          if (sameReplKey || sameCableGroup || samePipeLayer) {
+            const idx = entitiesRef.current.findIndex((e) => e.uid === other.uid);
+            if (idx >= 0) {
+              const [rem] = entitiesRef.current.splice(idx, 1);
+              unindexEntityFromTile(rem);
+              recordOp({ kind: 'entity-remove', ent: rem });
+            }
+          }
+        }
+      }
+
+      const ent: PlacedEntity = {
+        uid: nextUidRef.current++,
+        protoId: targetProto.id,
+        x: px,
+        y: py,
+        rotation: targetProto.noRot ? 0 : s.rotation,
+        color: effColor,
+      };
+      entitiesRef.current.push(ent);
+      indexEntityIntoTile(ent);
+      recordOp({ kind: 'entity-add', ent });
+
+      // Auto-shape basic GasPipe* (Straight/Bend/TJunction/Fourway/Half) + neighbors on the same layer!
+      if (targetProto.isPipe && s.pipeAutoShape) {
+        autoShapeBasicPipesAround(tx, ty, effPipeLayer);
+      }
+
+      syncCountsAndHistory();
+      scheduleRender();
+    },
+    [indexEntityIntoTile, unindexEntityFromTile, recordOp, autoShapeBasicPipesAround, syncCountsAndHistory, scheduleRender]
+  );
+
+  const placeDecalAt = useCallback(
+    (wx: number, wy: number, proto: DecalProto) => {
+      const s = stateRef.current;
+      const dx = s.decalSnap ? Math.floor(wx + 0.5) : Math.round(wx * 32) / 32;
+      const dy = s.decalSnap ? Math.floor(wy + 0.5) : Math.round(wy * 32) / 32;
+      const effColor = s.decalUseColor || proto.defaultCustomColor ? s.decalColor : '#FFFFFF';
+
+      // Avoid stacking identical decal on exact same position & angle while dragging
+      const dup = decalsRef.current.some(
+        (d) =>
+          d.id === proto.id &&
+          Math.abs(d.x - dx) < 0.05 &&
+          Math.abs(d.y - dy) < 0.05 &&
+          d.angle === s.decalAngle &&
+          d.color === effColor
+      );
+      if (dup) return;
+
+      const dec: PlacedDecal = {
+        uid: nextDecalUidRef.current++,
+        id: proto.id,
+        x: dx,
+        y: dy,
+        color: effColor,
+        angle: s.decalAngle,
+        zIndex: s.decalZIndex,
+        cleanable: s.decalCleanable,
+      };
+      decalsRef.current.push(dec);
+      recordOp({ kind: 'decal-add', dec });
+      syncCountsAndHistory();
+      scheduleRender();
+    },
+    [recordOp, syncCountsAndHistory, scheduleRender]
+  );
+
+  const removeTopDecalAt = useCallback(
+    (wx: number, wy: number) => {
+      let bestIdx = -1;
+      let best: PlacedDecal | null = null;
+      for (let i = 0; i < decalsRef.current.length; i++) {
+        const d = decalsRef.current[i];
+        if (Math.abs(d.x - wx) <= 0.52 && Math.abs(d.y - wy) <= 0.52) {
+          if (!best || d.zIndex > best.zIndex || (d.zIndex === best.zIndex && d.uid > best.uid)) {
+            best = d;
+            bestIdx = i;
+          }
+        }
+      }
+      if (bestIdx >= 0) {
+        const [removed] = decalsRef.current.splice(bestIdx, 1);
+        recordOp({ kind: 'decal-remove', dec: removed });
+        syncCountsAndHistory();
+        scheduleRender();
+        return true;
+      }
+      return false;
+    },
+    [recordOp, syncCountsAndHistory, scheduleRender]
+  );
+
+  const pickAt = useCallback(
+    (tx: number, ty: number, wx: number, wy: number) => {
+      const s = stateRef.current;
+      const list = entityByTileRef.current.get(tileKey(tx, ty));
+      if (list && list.length > 0) {
+        let best = list[0];
+        let bestDepth = s.entityProtoMap.get(best.protoId)?.drawDepth ?? 0;
+        for (let i = 1; i < list.length; i++) {
+          const d = s.entityProtoMap.get(list[i].protoId)?.drawDepth ?? 0;
+          if (d > bestDepth || (d === bestDepth && list[i].uid > best.uid)) {
+            best = list[i];
+            bestDepth = d;
+          }
+        }
+        const proto = s.entityProtoMap.get(best.protoId);
+        if (proto) {
+          setSelectedEntity(proto);
+          setRotation(best.rotation);
+          if (proto.isPipe) {
+            if (best.color) setPipeColor(best.color);
+            setPipeLayer((proto.pipeLayer ?? 0) as 0 | 1 | 2);
+          }
+          setActiveTool('entity');
+          scheduleRender();
+          return;
+        }
+      }
+      let bestDec: PlacedDecal | null = null;
+      for (let i = 0; i < decalsRef.current.length; i++) {
+        const d = decalsRef.current[i];
+        if (Math.abs(d.x - wx) <= 0.52 && Math.abs(d.y - wy) <= 0.52) {
+          if (!bestDec || d.zIndex > bestDec.zIndex || (d.zIndex === bestDec.zIndex && d.uid > bestDec.uid)) {
+            bestDec = d;
+          }
+        }
+      }
+      if (bestDec) {
+        const dp = s.decalProtoMap.get(bestDec.id);
+        if (dp) {
+          setSelectedDecal(dp);
+          setDecalColor(bestDec.color);
+          setDecalAngle(bestDec.angle);
+          setDecalZIndex(bestDec.zIndex);
+          setActiveTool('decal');
+          scheduleRender();
+          return;
+        }
+      }
+      const placedTile = tilesRef.current.get(tileKey(tx, ty));
+      if (placedTile) {
+        const tp = s.tileProtoMap.get(placedTile.id);
+        if (tp) {
+          setSelectedTile(tp);
+          setActiveTool('tile');
+          scheduleRender();
+        }
+      }
+    },
+    [scheduleRender]
+  );
+
+  const toggleFavEntity = useCallback((id: string) => {
+    setFavEntities((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  }, []);
+  const toggleFavTile = useCallback((id: string) => {
+    setFavTiles((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  }, []);
+  const toggleFavDecal = useCallback((id: string) => {
+    setFavDecals((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  }, []);
+
+  // Clipboard helpers (Copy / Cut / Delete / Paste / Rotate 90° CW)
+  const copySelectionToClipboard = useCallback(() => {
+    const sel = selectionRectRef.current;
+    if (!sel) return null;
+    const minX = Math.min(sel.x0, sel.x1);
+    const maxX = Math.max(sel.x0, sel.x1);
+    const minY = Math.min(sel.y0, sel.y1);
+    const maxY = Math.max(sel.y0, sel.y1);
+    const cbTiles: ClipboardData['tiles'] = [];
+    for (let y = minY; y <= maxY; y++) {
+      for (let x = minX; x <= maxX; x++) {
+        const t = tilesRef.current.get(tileKey(x, y));
+        if (t) cbTiles.push({ dx: x - minX, dy: y - minY, tile: { ...t } });
+      }
+    }
+    const cbDecals: ClipboardData['decals'] = [];
+    for (const d of decalsRef.current) {
+      if (d.x >= minX - 0.5 && d.x <= maxX + 0.5 && d.y >= minY - 0.5 && d.y <= maxY + 0.5) {
+        cbDecals.push({
+          dx: d.x - minX,
+          dy: d.y - minY,
+          dec: { id: d.id, color: d.color, angle: d.angle, zIndex: d.zIndex, cleanable: d.cleanable },
+        });
+      }
+    }
+    const cbEntities: ClipboardData['entities'] = [];
+    for (const e of entitiesRef.current) {
+      if (e.x >= minX - 0.5 && e.x <= maxX + 0.5 && e.y >= minY - 0.5 && e.y <= maxY + 0.5) {
+        cbEntities.push({
+          dx: e.x - minX,
+          dy: e.y - minY,
+          ent: { protoId: e.protoId, rotation: e.rotation, color: e.color },
+        });
+      }
+    }
+    const data: ClipboardData = {
+      width: maxX - minX + 1,
+      height: maxY - minY + 1,
+      tiles: cbTiles,
+      decals: cbDecals,
+      entities: cbEntities,
+    };
+    setClipboard(data);
+    return data;
+  }, []);
+
+  const deleteSelectionContents = useCallback(() => {
+    const sel = selectionRectRef.current;
+    if (!sel) return;
+    const minX = Math.min(sel.x0, sel.x1);
+    const maxX = Math.max(sel.x0, sel.x1);
+    const minY = Math.min(sel.y0, sel.y1);
+    const maxY = Math.max(sel.y0, sel.y1);
+    const ops: HistoryEntry[] = [];
+
+    for (let y = minY; y <= maxY; y++) {
+      for (let x = minX; x <= maxX; x++) {
+        const k = tileKey(x, y);
+        const prev = tilesRef.current.get(k);
+        if (prev) {
+          tilesRef.current.delete(k);
+          ops.push({ kind: 'tile', key: k, prev, next: undefined });
+        }
+      }
+    }
+    const keepDecals: PlacedDecal[] = [];
+    for (const d of decalsRef.current) {
+      if (d.x >= minX - 0.5 && d.x <= maxX + 0.5 && d.y >= minY - 0.5 && d.y <= maxY + 0.5) {
+        ops.push({ kind: 'decal-remove', dec: d });
+      } else {
+        keepDecals.push(d);
+      }
+    }
+    decalsRef.current = keepDecals;
+
+    const keepEnts: PlacedEntity[] = [];
+    for (const e of entitiesRef.current) {
+      if (e.x >= minX - 0.5 && e.x <= maxX + 0.5 && e.y >= minY - 0.5 && e.y <= maxY + 0.5) {
+        unindexEntityFromTile(e);
+        ops.push({ kind: 'entity-remove', ent: e });
+      } else {
+        keepEnts.push(e);
+      }
+    }
+    entitiesRef.current = keepEnts;
+
+    if (ops.length > 0) {
+      undoStackRef.current.push(ops.length === 1 ? ops[0] : { kind: 'batch', ops });
+      if (undoStackRef.current.length > 200) undoStackRef.current.shift();
+      redoStackRef.current = [];
+      syncCountsAndHistory();
+      scheduleRender();
+    }
+  }, [unindexEntityFromTile, syncCountsAndHistory, scheduleRender]);
+
+  const cutSelectionToClipboard = useCallback(() => {
+    const data = copySelectionToClipboard();
+    if (!data) return;
+    deleteSelectionContents();
+    setActiveTool('paste');
+  }, [copySelectionToClipboard, deleteSelectionContents]);
+
+  const rotateClipboard = useCallback(() => {
+    setClipboard((prev) => {
+      if (!prev) return prev;
+      // Rotate 90° clockwise around bounding box: (dx, dy) -> (dy, W-1-dx)
+      const W = prev.width;
+      return {
+        width: prev.height,
+        height: prev.width,
+        tiles: prev.tiles.map((t) => ({ dx: t.dy, dy: W - 1 - t.dx, tile: { ...t.tile } })),
+        decals: prev.decals.map((d) => ({
+          dx: d.dy,
+          dy: W - 1 - d.dx,
+          dec: { ...d.dec, angle: (d.dec.angle + 90) % 360 },
+        })),
+        entities: prev.entities.map((e) => {
+          const ep = stateRef.current.entityProtoMap.get(e.ent.protoId);
+          return {
+            dx: e.dy,
+            dy: W - 1 - e.dx,
+            ent: { ...e.ent, rotation: ep?.noRot ? 0 : (e.ent.rotation + 1) % 4 },
+          };
+        }),
+      };
+    });
+  }, []);
+
+  const pasteClipboardAt = useCallback(
+    (baseX: number, baseY: number) => {
+      const cb = stateRef.current.clipboard;
+      if (!cb) return;
+      const ops: HistoryEntry[] = [];
+      for (const t of cb.tiles) {
+        const tx = baseX + Math.round(t.dx);
+        const ty = baseY + Math.round(t.dy);
+        const k = tileKey(tx, ty);
+        const prev = tilesRef.current.get(k);
+        const next = { ...t.tile };
+        tilesRef.current.set(k, next);
+        ops.push({ kind: 'tile', key: k, prev, next });
+      }
+      for (const d of cb.decals) {
+        const dec: PlacedDecal = {
+          uid: nextDecalUidRef.current++,
+          ...d.dec,
+          x: baseX + d.dx,
+          y: baseY + d.dy,
+        };
+        decalsRef.current.push(dec);
+        ops.push({ kind: 'decal-add', dec });
+      }
+      for (const e of cb.entities) {
+        const ent: PlacedEntity = {
+          uid: nextUidRef.current++,
+          ...e.ent,
+          x: baseX + e.dx,
+          y: baseY + e.dy,
+        };
+        entitiesRef.current.push(ent);
+        indexEntityIntoTile(ent);
+        ops.push({ kind: 'entity-add', ent });
+      }
+      if (ops.length > 0) {
+        undoStackRef.current.push(ops.length === 1 ? ops[0] : { kind: 'batch', ops });
+        if (undoStackRef.current.length > 200) undoStackRef.current.shift();
+        redoStackRef.current = [];
+        syncCountsAndHistory();
+        scheduleRender();
+      }
+    },
+    [indexEntityIntoTile, syncCountsAndHistory, scheduleRender]
+  );
+
+  // Component copy / apply helpers
+  const copyComponentAt = useCallback((tx: number, ty: number, wx: number, wy: number) => {
+    const s = stateRef.current;
+    const list = entityByTileRef.current.get(tileKey(tx, ty));
+    if (list && list.length > 0) {
+      let best = list[0];
+      let bestDepth = s.entityProtoMap.get(best.protoId)?.drawDepth ?? 0;
+      for (let i = 1; i < list.length; i++) {
+        const d = s.entityProtoMap.get(list[i].protoId)?.drawDepth ?? 0;
+        if (d > bestDepth || (d === bestDepth && list[i].uid > best.uid)) {
+          best = list[i];
+          bestDepth = d;
+        }
+      }
+      const ep = s.entityProtoMap.get(best.protoId);
+      if (ep) {
+        setCopiedComp({
+          kind: 'entity',
+          protoId: ep.id,
+          label: ep.name,
+          rotation: best.rotation,
+          color: best.color ?? ep.pipeColor,
+          pipeLayer: ep.pipeLayer,
+          drawDepth: ep.drawDepth,
+          placementMode: ep.placementMode,
+          smoothKey: ep.iconSmooth?.key,
+          smoothMode: ep.iconSmooth?.mode,
+          replacementKey: ep.replacementKey,
+          tags: ep.tags,
+          folder: ep.folder,
+        });
+        setShowF9(true);
+        setToolsTab('components');
+        return;
+      }
+    }
+    let bestDec: PlacedDecal | null = null;
+    for (const d of decalsRef.current) {
+      if (Math.abs(d.x - wx) <= 0.52 && Math.abs(d.y - wy) <= 0.52) {
+        if (!bestDec || d.zIndex > bestDec.zIndex || (d.zIndex === bestDec.zIndex && d.uid > bestDec.uid)) bestDec = d;
+      }
+    }
+    if (bestDec) {
+      setCopiedComp({
+        kind: 'decal',
+        protoId: bestDec.id,
+        label: bestDec.id,
+        rotation: bestDec.angle,
+        color: bestDec.color,
+        zIndex: bestDec.zIndex,
+        cleanable: bestDec.cleanable,
+      });
+      setShowF9(true);
+      setToolsTab('components');
+      return;
+    }
+    const tile = tilesRef.current.get(tileKey(tx, ty));
+    if (tile) {
+      const tp = s.tileProtoMap.get(tile.id);
+      if (tp) {
+        setCopiedComp({ kind: 'tile', protoId: tp.id, label: tp.name, rotation: 0, variant: tile.variant });
+        setShowF9(true);
+        setToolsTab('components');
+      }
+    }
+  }, []);
+
+  const applyComponentAt = useCallback(
+    (tx: number, ty: number, wx: number, wy: number) => {
+      const s = stateRef.current;
+      const cc = s.copiedComp;
+      if (!cc) return;
+      const mask = s.compApplyMask;
+
+      if (cc.kind === 'entity') {
+        const list = entityByTileRef.current.get(tileKey(tx, ty));
+        if (!list || list.length === 0) return;
+        let best = list[0];
+        let bestDepth = s.entityProtoMap.get(best.protoId)?.drawDepth ?? 0;
+        for (let i = 1; i < list.length; i++) {
+          const d = s.entityProtoMap.get(list[i].protoId)?.drawDepth ?? 0;
+          if (d > bestDepth || (d === bestDepth && list[i].uid > best.uid)) {
+            best = list[i];
+            bestDepth = d;
+          }
+        }
+        const prevProtoId = best.protoId;
+        const prevRot = best.rotation;
+        const prevColor = best.color;
+        if (mask.rotation) best.rotation = cc.rotation;
+        if (mask.color && cc.color) best.color = cc.color;
+        if (mask.layerOrZ && cc.pipeLayer !== undefined) {
+          const ep = s.entityProtoMap.get(best.protoId);
+          const altId = ep?.pipeAltProtos?.[cc.pipeLayer];
+          if (altId && s.entityProtoMap.has(altId)) best.protoId = altId;
+        }
+        recordOp({
+          kind: 'entity-update',
+          uid: best.uid,
+          prevProtoId,
+          prevRot,
+          prevColor,
+          nextProtoId: best.protoId,
+          nextRot: best.rotation,
+          nextColor: best.color,
+        });
+        syncCountsAndHistory();
+        scheduleRender();
+      } else if (cc.kind === 'decal') {
+        let bestDec: PlacedDecal | null = null;
+        for (const d of decalsRef.current) {
+          if (Math.abs(d.x - wx) <= 0.52 && Math.abs(d.y - wy) <= 0.52) {
+            if (!bestDec || d.zIndex > bestDec.zIndex || (d.zIndex === bestDec.zIndex && d.uid > bestDec.uid)) bestDec = d;
+          }
+        }
+        if (!bestDec) return;
+        const prev = { ...bestDec };
+        if (mask.rotation) bestDec.angle = cc.rotation;
+        if (mask.color && cc.color) bestDec.color = cc.color;
+        if (mask.layerOrZ && cc.zIndex !== undefined) bestDec.zIndex = cc.zIndex;
+        if (mask.cleanable && cc.cleanable !== undefined) bestDec.cleanable = cc.cleanable;
+        recordOp({ kind: 'decal-update', uid: bestDec.uid, prev, next: { ...bestDec } });
+        syncCountsAndHistory();
+        scheduleRender();
+      }
+    },
+    [recordOp, syncCountsAndHistory, scheduleRender]
+  );
+
+  // Selection counts memo for F9 Буфер tab
+  const selectionCounts = useMemo(() => {
+    if (!selectionRect) return null;
+    const minX = Math.min(selectionRect.x0, selectionRect.x1);
+    const maxX = Math.max(selectionRect.x0, selectionRect.x1);
+    const minY = Math.min(selectionRect.y0, selectionRect.y1);
+    const maxY = Math.max(selectionRect.y0, selectionRect.y1);
+    let tiles = 0;
+    for (let y = minY; y <= maxY; y++) {
+      for (let x = minX; x <= maxX; x++) {
+        if (tilesRef.current.has(tileKey(x, y))) tiles++;
+      }
+    }
+    const decals = decalsRef.current.filter(
+      (d) => d.x >= minX - 0.5 && d.x <= maxX + 0.5 && d.y >= minY - 0.5 && d.y <= maxY + 0.5
+    ).length;
+    const entities = entitiesRef.current.filter(
+      (e) => e.x >= minX - 0.5 && e.x <= maxX + 0.5 && e.y >= minY - 0.5 && e.y <= maxY + 0.5
+    ).length;
+    return { w: maxX - minX + 1, h: maxY - minY + 1, tiles, decals, entities };
+  }, [selectionRect, counts]);
+
+  // Canvas pointer handlers
+  const handlePointerDown = useCallback(
+    (e: React.PointerEvent<HTMLCanvasElement>) => {
+      e.currentTarget.setPointerCapture(e.pointerId);
+      const hover = computeHover(e.clientX, e.clientY);
+      const ps = pointerStateRef.current;
+      ps.lastX = e.clientX;
+      ps.lastY = e.clientY;
+      ps.lastTileKey = '';
+
+      // MMB or Space+LMB -> pan
+      if (e.button === 1 || (e.button === 0 && spaceDownRef.current)) {
+        ps.panning = true;
+        return;
+      }
+
+      const s = stateRef.current;
+
+      // RMB -> quick erase (entity, decal, or tile depending on tool)
+      if (e.button === 2) {
+        ps.erasing = true;
+        activeStrokeOpsRef.current = [];
+        if (s.activeTool === 'tile' || s.activeTool === 'erase-tile') {
+          placeTileAt(hover.tileX, hover.tileY, null);
+        } else if (s.activeTool === 'decal' || s.activeTool === 'erase-decal') {
+          removeTopDecalAt(hover.worldX, hover.worldY);
+        } else {
+          removeTopEntityAt(hover.tileX, hover.tileY);
+        }
+        ps.lastTileKey = tileKey(hover.tileX, hover.tileY);
+        return;
+      }
+
+      if (e.button === 0) {
+        if (s.activeTool === 'pick') {
+          pickAt(hover.tileX, hover.tileY, hover.worldX, hover.worldY);
+          return;
+        }
+        if (s.activeTool === 'comp-copy') {
+          copyComponentAt(hover.tileX, hover.tileY, hover.worldX, hover.worldY);
+          return;
+        }
+        if (s.activeTool === 'comp-apply') {
+          applyComponentAt(hover.tileX, hover.tileY, hover.worldX, hover.worldY);
+          return;
+        }
+        if (s.activeTool === 'paste') {
+          pasteClipboardAt(hover.tileX, hover.tileY);
+          return;
+        }
+        if (s.activeTool === 'select') {
+          selectingRef.current = true;
+          const rect = { x0: hover.tileX, y0: hover.tileY, x1: hover.tileX, y1: hover.tileY };
+          selectionRectRef.current = rect;
+          setSelectionRect(rect);
+          scheduleRender();
+          return;
+        }
+        if (s.activeTool === 'shape') {
+          shapeDragRef.current = {
+            x0: hover.tileX,
+            y0: hover.tileY,
+            x1: hover.tileX,
+            y1: hover.tileY,
+            kind: s.shapeKind,
+            target: s.shapeTarget,
+          };
+          scheduleRender();
+          return;
+        }
+        if (s.activeTool === 'flood-fill' && s.selectedTile) {
+          const { cells } = computeTileFloodFill(
+            hover.tileX,
+            hover.tileY,
+            tilesRef.current,
+            entityByTileRef.current,
+            s.entityProtoMap
+          );
+          if (cells.length > 0) {
+            activeStrokeOpsRef.current = [];
+            const savedBrush = stateRef.current.tileBrushSize;
+            stateRef.current.tileBrushSize = 1;
+            for (const c of cells) placeTileAt(c.x, c.y, s.selectedTile);
+            stateRef.current.tileBrushSize = savedBrush;
+            commitStroke();
+          }
+          return;
+        }
+        if (s.activeTool === 'tile-noise' || s.activeTool === 'decal-noise') {
+          noiseDragRectRef.current = { x0: hover.tileX, y0: hover.tileY, x1: hover.tileX, y1: hover.tileY };
+          scheduleRender();
+          return;
+        }
+        ps.painting = true;
+        activeStrokeOpsRef.current = [];
+        if (s.activeTool === 'tile' && s.selectedTile) {
+          placeTileAt(hover.tileX, hover.tileY, s.selectedTile);
+        } else if (s.activeTool === 'decal' && s.selectedDecal) {
+          placeDecalAt(hover.worldX, hover.worldY, s.selectedDecal);
+        } else if (s.activeTool === 'erase-decal') {
+          removeTopDecalAt(hover.worldX, hover.worldY);
+        } else if (s.activeTool === 'erase-tile') {
+          placeTileAt(hover.tileX, hover.tileY, null);
+        } else if (s.activeTool === 'erase-entity') {
+          removeTopEntityAt(hover.tileX, hover.tileY);
+        } else if (s.activeTool === 'entity' && s.selectedEntity) {
+          placeEntityAt(hover.placeX, hover.placeY, s.selectedEntity, false);
+        }
+        ps.lastTileKey = tileKey(hover.tileX, hover.tileY);
+      }
+    },
+    [computeHover, placeTileAt, placeDecalAt, removeTopDecalAt, removeTopEntityAt, placeEntityAt, pickAt]
+  );
+
+  const handlePointerMove = useCallback(
+    (e: React.PointerEvent<HTMLCanvasElement>) => {
+      const ps = pointerStateRef.current;
+      if (ps.panning) {
+        const tilePx = 32 * camRef.current.zoom;
+        const dx = e.clientX - ps.lastX;
+        const dy = e.clientY - ps.lastY;
+        camRef.current.x -= dx / tilePx;
+        camRef.current.y += dy / tilePx;
+        ps.lastX = e.clientX;
+        ps.lastY = e.clientY;
+        scheduleRender();
+        return;
+      }
+
+      const hover = computeHover(e.clientX, e.clientY);
+      setCursorCoords((prev) =>
+        prev.x === hover.tileX && prev.y === hover.tileY ? prev : { x: hover.tileX, y: hover.tileY }
+      );
+
+      if (selectingRef.current && selectionRectRef.current) {
+        selectionRectRef.current = { ...selectionRectRef.current, x1: hover.tileX, y1: hover.tileY };
+        scheduleRender();
+        return;
+      }
+      if (shapeDragRef.current) {
+        shapeDragRef.current = { ...shapeDragRef.current, x1: hover.tileX, y1: hover.tileY };
+        scheduleRender();
+        return;
+      }
+      if (noiseDragRectRef.current) {
+        noiseDragRectRef.current = { ...noiseDragRectRef.current, x1: hover.tileX, y1: hover.tileY };
+        scheduleRender();
+        return;
+      }
+
+      const s = stateRef.current;
+      const curKey = `${Math.round(hover.placeX * 4)},${Math.round(hover.placeY * 4)}`;
+      if (ps.erasing) {
+        if (curKey !== ps.lastTileKey) {
+          if (s.activeTool === 'tile' || s.activeTool === 'erase-tile') {
+            placeTileAt(hover.tileX, hover.tileY, null);
+          } else if (s.activeTool === 'decal' || s.activeTool === 'erase-decal') {
+            removeTopDecalAt(hover.worldX, hover.worldY);
+          } else {
+            removeTopEntityAt(hover.tileX, hover.tileY);
+          }
+          ps.lastTileKey = curKey;
+        }
+      } else if (ps.painting && curKey !== ps.lastTileKey) {
+        if (s.activeTool === 'tile' && s.selectedTile) {
+          placeTileAt(hover.tileX, hover.tileY, s.selectedTile);
+        } else if (s.activeTool === 'decal' && s.selectedDecal) {
+          placeDecalAt(hover.worldX, hover.worldY, s.selectedDecal);
+        } else if (s.activeTool === 'erase-decal') {
+          removeTopDecalAt(hover.worldX, hover.worldY);
+        } else if (s.activeTool === 'erase-tile') {
+          placeTileAt(hover.tileX, hover.tileY, null);
+        } else if (s.activeTool === 'erase-entity') {
+          removeTopEntityAt(hover.tileX, hover.tileY);
+        } else if (s.activeTool === 'entity' && s.selectedEntity) {
+          placeEntityAt(hover.placeX, hover.placeY, s.selectedEntity, true);
+        }
+        ps.lastTileKey = curKey;
+      }
+
+      scheduleRender();
+    },
+    [computeHover, placeTileAt, placeDecalAt, removeTopDecalAt, removeTopEntityAt, placeEntityAt, scheduleRender]
+  );
+
+  const handlePointerUp = useCallback(() => {
+    const ps = pointerStateRef.current;
+    const s = stateRef.current;
+
+    if (selectingRef.current) {
+      selectingRef.current = false;
+      if (selectionRectRef.current) setSelectionRect({ ...selectionRectRef.current });
+      scheduleRender();
+      return;
+    }
+
+    if (shapeDragRef.current) {
+      const sd = shapeDragRef.current;
+      shapeDragRef.current = null;
+      const cells = getShapeCells(sd.kind, sd.x0, sd.y0, sd.x1, sd.y1);
+      activeStrokeOpsRef.current = [];
+      if (sd.target === 'tile' && s.selectedTile) {
+        const savedBrush = stateRef.current.tileBrushSize;
+        stateRef.current.tileBrushSize = 1;
+        for (const c of cells) placeTileAt(c.x, c.y, s.selectedTile);
+        stateRef.current.tileBrushSize = savedBrush;
+      } else if (sd.target === 'entity' && s.selectedEntity) {
+        for (const c of cells) placeEntityAt(c.x, c.y, s.selectedEntity, true);
+      } else if (sd.target === 'decal' && s.selectedDecal) {
+        for (const c of cells) placeDecalAt(c.x, c.y, s.selectedDecal);
+      }
+      commitStroke();
+      scheduleRender();
+      return;
+    }
+
+    if (noiseDragRectRef.current) {
+      const nr = noiseDragRectRef.current;
+      noiseDragRectRef.current = null;
+      const minX = Math.min(nr.x0, nr.x1);
+      const maxX = Math.max(nr.x0, nr.x1);
+      const minY = Math.min(nr.y0, nr.y1);
+      const maxY = Math.max(nr.y0, nr.y1);
+      activeStrokeOpsRef.current = [];
+
+      if (s.activeTool === 'tile-noise' && s.tileNoiseItems.length > 0) {
+        const savedBrush = stateRef.current.tileBrushSize;
+        stateRef.current.tileBrushSize = 1;
+        for (let y = minY; y <= maxY; y++) {
+          for (let x = minX; x <= maxX; x++) {
+            const dens = coordHashRng(s.tileNoiseSeed, x, y, 1) * 100;
+            if (dens > s.tileNoiseDensity) continue;
+            const pick = pickWeighted(s.tileNoiseItems, coordHashRng(s.tileNoiseSeed, x, y, 2));
+            if (!pick) continue;
+            const tp = s.tileProtoMap.get(pick.id);
+            if (tp) placeTileAt(x, y, tp);
+          }
+        }
+        stateRef.current.tileBrushSize = savedBrush;
+      } else if (s.activeTool === 'decal-noise' && s.decalNoiseItems.length > 0) {
+        for (let y = minY; y <= maxY; y++) {
+          for (let x = minX; x <= maxX; x++) {
+            const dens = coordHashRng(s.decalNoiseSeed, x, y, 11) * 100;
+            if (dens > s.decalNoiseDensity) continue;
+            const pick = pickWeighted(s.decalNoiseItems, coordHashRng(s.decalNoiseSeed, x, y, 12));
+            if (!pick) continue;
+            const dp = s.decalProtoMap.get(pick.id);
+            if (!dp) continue;
+            const angle =
+              s.decalNoiseRotMode === 'cardinal'
+                ? Math.floor(coordHashRng(s.decalNoiseSeed, x, y, 13) * 4) * 90
+                : s.decalNoiseRotMode === 'free'
+                  ? Math.floor(coordHashRng(s.decalNoiseSeed, x, y, 13) * 360)
+                  : s.decalAngle;
+            const dec: PlacedDecal = {
+              uid: nextDecalUidRef.current++,
+              id: dp.id,
+              x,
+              y,
+              color: s.decalUseColor || dp.defaultCustomColor ? s.decalColor : '#FFFFFF',
+              angle,
+              zIndex: s.decalZIndex,
+              cleanable: s.decalCleanable,
+            };
+            decalsRef.current.push(dec);
+            recordOp({ kind: 'decal-add', dec });
+          }
+        }
+      }
+      commitStroke();
+      syncCountsAndHistory();
+      scheduleRender();
+      return;
+    }
+
+    ps.panning = false;
+    ps.painting = false;
+    ps.erasing = false;
+    commitStroke();
+  }, [commitStroke, placeTileAt, placeEntityAt, placeDecalAt, recordOp, syncCountsAndHistory, scheduleRender]);
+
+  useEffect(() => {
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    const onWheel = (e: WheelEvent) => {
+      e.preventDefault();
+      const rect = canvas.getBoundingClientRect();
+      const sx = e.clientX - rect.left;
+      const sy = e.clientY - rect.top;
+
+      const oldZoom = camRef.current.zoom;
+      const factor = e.deltaY < 0 ? 1.16 : 1 / 1.16;
+      const newZoom = Math.max(0.25, Math.min(5, oldZoom * factor));
+      if (newZoom === oldZoom) return;
+
+      const oldTilePx = 32 * oldZoom;
+      const newTilePx = 32 * newZoom;
+      const wx = camRef.current.x + (sx - rect.width / 2) / oldTilePx;
+      const wy = camRef.current.y - (sy - rect.height / 2) / oldTilePx;
+      camRef.current.zoom = newZoom;
+      camRef.current.x = wx - (sx - rect.width / 2) / newTilePx;
+      camRef.current.y = wy + (sy - rect.height / 2) / newTilePx;
+
+      setZoomPercent(Math.round(newZoom * 100));
+      computeHover(e.clientX, e.clientY);
+      scheduleRender();
+    };
+    canvas.addEventListener('wheel', onWheel, { passive: false });
+    return () => canvas.removeEventListener('wheel', onWheel);
+  }, [computeHover, scheduleRender]);
+
+  const bringF5Front = useCallback(() => {
+    setF5Z(nextZRef.current++);
+  }, []);
+  const bringF6Front = useCallback(() => {
+    setF6Z(nextZRef.current++);
+  }, []);
+  const bringF8Front = useCallback(() => {
+    setF8Z(nextZRef.current++);
+  }, []);
+  const bringF9Front = useCallback(() => {
+    setF9Z(nextZRef.current++);
+  }, []);
+
+  // Global keyboard shortcuts (F5 = Entity menu, F6 = Tile menu, F8 = Decal menu, R/Q = Rotate, G = Grid, T = Subfloor, E = Pick, Ctrl+Z/Y)
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement | null;
+      const isTyping =
+        target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.tagName === 'SELECT');
+
+      if (e.code === 'F5') {
+        e.preventDefault();
+        setShowF5((v) => {
+          const next = !v;
+          if (next) setF5Z(nextZRef.current++);
+          return next;
+        });
+        return;
+      }
+      if (e.code === 'F6') {
+        e.preventDefault();
+        setShowF6((v) => {
+          const next = !v;
+          if (next) setF6Z(nextZRef.current++);
+          return next;
+        });
+        return;
+      }
+      if (e.code === 'F8') {
+        e.preventDefault();
+        setShowF8((v) => {
+          const next = !v;
+          if (next) setF8Z(nextZRef.current++);
+          return next;
+        });
+        return;
+      }
+      if (e.code === 'F9') {
+        e.preventDefault();
+        setShowF9((v) => {
+          const next = !v;
+          if (next) setF9Z(nextZRef.current++);
+          return next;
+        });
+        return;
+      }
+
+      if (isTyping) return;
+
+      if (e.code === 'Space') {
+        spaceDownRef.current = true;
+      }
+      keysDownRef.current.add(e.code);
+
+      if ((e.ctrlKey || e.metaKey) && e.code === 'KeyZ') {
+        e.preventDefault();
+        if (e.shiftKey) handleRedo();
+        else handleUndo();
+        return;
+      }
+      if ((e.ctrlKey || e.metaKey) && e.code === 'KeyY') {
+        e.preventDefault();
+        handleRedo();
+        return;
+      }
+      if ((e.ctrlKey || e.metaKey) && e.code === 'KeyC' && selectionRectRef.current) {
+        e.preventDefault();
+        copySelectionToClipboard();
+        return;
+      }
+      if ((e.ctrlKey || e.metaKey) && e.code === 'KeyX' && selectionRectRef.current) {
+        e.preventDefault();
+        cutSelectionToClipboard();
+        return;
+      }
+      if ((e.ctrlKey || e.metaKey) && e.code === 'KeyV' && stateRef.current.clipboard) {
+        e.preventDefault();
+        setActiveTool('paste');
+        return;
+      }
+      if (e.code === 'Delete' && selectionRectRef.current) {
+        e.preventDefault();
+        deleteSelectionContents();
+        return;
+      }
+      if (e.code === 'KeyR') {
+        e.preventDefault();
+        if (stateRef.current.activeTool === 'paste') rotateClipboard();
+        else if (stateRef.current.activeTool === 'decal') setDecalAngle((a) => (a + 90) % 360);
+        else setRotation((r) => (r + 1) % 4);
+      } else if (e.code === 'KeyQ') {
+        e.preventDefault();
+        if (stateRef.current.activeTool === 'decal') setDecalAngle((a) => (a + 270) % 360);
+        else setRotation((r) => (r + 3) % 4);
+      } else if (e.code === 'KeyG') {
+        setShowGrid((g) => !g);
+      } else if (e.code === 'KeyT') {
+        setShowSubfloor((s) => !s);
+      } else if (e.code === 'KeyL') {
+        setLayers((prev) => ({ ...prev, lightingEnabled: !prev.lightingEnabled }));
+      } else if (e.code === 'KeyE') {
+        setActiveTool((prev) => (prev === 'pick' ? (selectedEntity ? 'entity' : selectedTile ? 'tile' : 'none') : 'pick'));
+      } else if (e.code === 'Escape') {
+        setActiveTool('none');
+      }
+    };
+
+    const onKeyUp = (e: KeyboardEvent) => {
+      if (e.code === 'Space') spaceDownRef.current = false;
+      keysDownRef.current.delete(e.code);
+    };
+
+    window.addEventListener('keydown', onKeyDown);
+    window.addEventListener('keyup', onKeyUp);
+    return () => {
+      window.removeEventListener('keydown', onKeyDown);
+      window.removeEventListener('keyup', onKeyUp);
+    };
+  }, [handleUndo, handleRedo, selectedEntity, selectedTile]);
+
+  return (
+    <div className="relative w-full h-full overflow-hidden bg-[#030306]">
+      {/* Full-viewport SS14 Space Canvas */}
+      <canvas
+        ref={canvasRef}
+        className={`w-full h-full block ${
+          spaceDownRef.current ? 'cursor-grab' : activeTool === 'pick' ? 'cursor-crosshair' : 'cursor-default'
+        }`}
+        onPointerDown={handlePointerDown}
+        onPointerMove={handlePointerMove}
+        onPointerUp={handlePointerUp}
+        onPointerCancel={handlePointerUp}
+        onPointerLeave={() => {
+          hoverRef.current.inside = false;
+          hoveredEntityUidRef.current = null;
+          scheduleRender();
+        }}
+        onContextMenu={(e) => e.preventDefault()}
+      />
+
+      {/* Minimal SS14 NanoUI Top Bar */}
+      <header className="fixed top-0 left-0 right-0 h-10 z-40 px-2.5 bg-[#1b1c22]/92 border-b border-[#383c54] backdrop-blur-md flex items-center justify-between gap-2">
+        {/* Brand */}
+        <div className="flex items-center gap-2 min-w-0 shrink-0">
+          <Ss14LogoMark />
+          <span className="text-[13px] font-semibold tracking-tight text-[#fff5ee] whitespace-nowrap">
+            {t.appName}
+          </span>
+        </div>
+
+        {/* Center mapping controls */}
+        <nav className="flex items-center gap-1 min-w-0 shrink-0" aria-label={t.navAria}>
+          <button
+            type="button"
+            onClick={() =>
+              setShowF5((v) => {
+                const next = !v;
+                if (next) bringF5Front();
+                return next;
+              })
+            }
+            aria-pressed={showF5}
+            className={`h-7 px-2 flex items-center gap-1 text-[11px] font-medium rounded-[2px] border transition-colors whitespace-nowrap active:scale-[0.97] ${
+              showF5
+                ? 'bg-[#3e6c45] border-[#5a9c64] text-[#fff5ee]'
+                : 'bg-[#2c2f42] hover:bg-[#3d415b] border-[#434763] text-[#d8dbe8]'
+            }`}
+          >
+            <Blocks className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+            <span className="hidden md:inline">{t.entities}</span>
+            <kbd className="font-mono-ss14 text-[9px] px-1 rounded-[2px] bg-black/30 text-[#e8dcc2]">F5</kbd>
+          </button>
+
+          <button
+            type="button"
+            onClick={() =>
+              setShowF6((v) => {
+                const next = !v;
+                if (next) bringF6Front();
+                return next;
+              })
+            }
+            aria-pressed={showF6}
+            className={`h-7 px-2 flex items-center gap-1 text-[11px] font-medium rounded-[2px] border transition-colors whitespace-nowrap active:scale-[0.97] ${
+              showF6
+                ? 'bg-[#3e6c45] border-[#5a9c64] text-[#fff5ee]'
+                : 'bg-[#2c2f42] hover:bg-[#3d415b] border-[#434763] text-[#d8dbe8]'
+            }`}
+          >
+            <Layers className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+            <span className="hidden md:inline">{t.tiles}</span>
+            <kbd className="font-mono-ss14 text-[9px] px-1 rounded-[2px] bg-black/30 text-[#e8dcc2]">F6</kbd>
+          </button>
+
+          <button
+            type="button"
+            onClick={() =>
+              setShowF8((v) => {
+                const next = !v;
+                if (next) bringF8Front();
+                return next;
+              })
+            }
+            aria-pressed={showF8}
+            className={`h-7 px-2 flex items-center gap-1 text-[11px] font-medium rounded-[2px] border transition-colors whitespace-nowrap active:scale-[0.97] ${
+              showF8
+                ? 'bg-[#3e6c45] border-[#5a9c64] text-[#fff5ee]'
+                : 'bg-[#2c2f42] hover:bg-[#3d415b] border-[#434763] text-[#d8dbe8]'
+            }`}
+          >
+            <Stamp className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+            <span className="hidden md:inline">{t.decals}</span>
+            <kbd className="font-mono-ss14 text-[9px] px-1 rounded-[2px] bg-black/30 text-[#e8dcc2]">F8</kbd>
+          </button>
+
+          <button
+            type="button"
+            onClick={() =>
+              setShowF9((v) => {
+                const next = !v;
+                if (next) bringF9Front();
+                return next;
+              })
+            }
+            aria-pressed={showF9}
+            title={t.toolsTitle}
+            className={`h-7 px-2 flex items-center gap-1 text-[11px] font-medium rounded-[2px] border transition-colors whitespace-nowrap active:scale-[0.97] ${
+              showF9
+                ? 'bg-[#3e6c45] border-[#5a9c64] text-[#fff5ee]'
+                : 'bg-[#2c2f42] hover:bg-[#3d415b] border-[#434763] text-[#d8dbe8]'
+            }`}
+          >
+            <Wrench className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+            <span className="hidden lg:inline">{t.tools}</span>
+            <kbd className="font-mono-ss14 text-[9px] px-1 rounded-[2px] bg-black/30 text-[#e8dcc2]">F9</kbd>
+          </button>
+
+          <span className="w-px h-5 bg-[#383c54] mx-0.5 shrink-0" aria-hidden="true" />
+
+          <button
+            type="button"
+            onClick={() => setRotation((r) => (r + 1) % 4)}
+            title={t.rotateTitle}
+            aria-label={t.rotateAria}
+            className="h-7 px-1.5 flex items-center gap-1 text-[11px] rounded-[2px] bg-[#262938] hover:bg-[#363a50] border border-[#3c4059] text-[#d8dbe8] transition-colors whitespace-nowrap active:scale-[0.97]"
+          >
+            <RotateCw className="w-3.5 h-3.5" aria-hidden="true" />
+            <span className="hidden lg:inline font-mono-ss14 text-[10px]">{rotation * 90}°</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() =>
+              setActiveTool((prev) =>
+                prev === 'pick' ? (selectedEntity ? 'entity' : selectedTile ? 'tile' : 'none') : 'pick'
+              )
+            }
+            aria-pressed={activeTool === 'pick'}
+            title={t.pickTitle}
+            aria-label={t.pickAria}
+            className={`h-7 w-7 flex items-center justify-center rounded-[2px] border transition-colors active:scale-[0.97] ${
+              activeTool === 'pick'
+                ? 'bg-[#3e6c45] border-[#5a9c64] text-[#fff5ee]'
+                : 'bg-[#262938] hover:bg-[#363a50] border-[#3c4059] text-[#d8dbe8]'
+            }`}
+          >
+            <Pipette className="w-3.5 h-3.5" aria-hidden="true" />
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setShowGrid((g) => !g)}
+            aria-pressed={showGrid}
+            title={t.gridTitle}
+            aria-label={t.gridAria}
+            className={`h-7 w-7 flex items-center justify-center rounded-[2px] border transition-colors active:scale-[0.97] ${
+              showGrid
+                ? 'bg-[#464966] border-[#a88b5e] text-[#fff5ee]'
+                : 'bg-[#262938] hover:bg-[#363a50] border-[#3c4059] text-[#9fa4b8]'
+            }`}
+          >
+            <Grid3x3 className="w-3.5 h-3.5" aria-hidden="true" />
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setLayers((prev) => ({ ...prev, lightingEnabled: !prev.lightingEnabled }))}
+            aria-pressed={layers.lightingEnabled}
+            title={t.lightTitle}
+            aria-label={t.lightAria}
+            className={`h-7 w-7 flex items-center justify-center rounded-[2px] border transition-colors active:scale-[0.97] ${
+              layers.lightingEnabled
+                ? 'bg-[#4f4324] border-[#e6b812] text-[#ffd966]'
+                : 'bg-[#262938] hover:bg-[#363a50] border-[#3c4059] text-[#9fa4b8]'
+            }`}
+          >
+            <Sun className="w-3.5 h-3.5" aria-hidden="true" />
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setShowSubfloor((s) => !s)}
+            aria-pressed={showSubfloor}
+            title={t.subfloorTitle}
+            aria-label={t.subfloorAria}
+            className={`h-7 px-1.5 flex items-center gap-1 text-[11px] rounded-[2px] border transition-colors whitespace-nowrap active:scale-[0.97] ${
+              showSubfloor
+                ? 'bg-[#464966] border-[#a88b5e] text-[#fff5ee]'
+                : 'bg-[#262938] hover:bg-[#363a50] border-[#3c4059] text-[#9fa4b8]'
+            }`}
+          >
+            <Eye className="w-3.5 h-3.5" aria-hidden="true" />
+            <span className="hidden lg:inline">{t.subfloor}</span>
+          </button>
+
+          <span className="w-px h-5 bg-[#383c54] mx-1 shrink-0" aria-hidden="true" />
+
+          <button
+            type="button"
+            onClick={handleUndo}
+            disabled={historySizes.undo === 0}
+            title={t.undoTitle}
+            aria-label={t.undoAria}
+            className="h-7 w-7 flex items-center justify-center rounded-[2px] bg-[#262938] hover:bg-[#363a50] disabled:opacity-35 disabled:pointer-events-none border border-[#3c4059] text-[#d8dbe8] transition-colors"
+          >
+            <Undo2 className="w-3.5 h-3.5" aria-hidden="true" />
+          </button>
+          <button
+            type="button"
+            onClick={handleRedo}
+            disabled={historySizes.redo === 0}
+            title={t.redoTitle}
+            aria-label={t.redoAria}
+            className="h-7 w-7 flex items-center justify-center rounded-[2px] bg-[#262938] hover:bg-[#363a50] disabled:opacity-35 disabled:pointer-events-none border border-[#3c4059] text-[#d8dbe8] transition-colors"
+          >
+            <Redo2 className="w-3.5 h-3.5" aria-hidden="true" />
+          </button>
+        </nav>
+
+        {/* Right telemetry */}
+        <div className="flex items-center gap-2 shrink-0 text-[11px] font-mono-ss14 tabular-nums text-[#b6bcda]">
+          <span className="hidden 2xl:inline text-[#8d93b0] whitespace-nowrap">
+            {t.statsLine(counts.tiles, counts.decals, counts.entities)}
+            {savedNotice && <span className="ml-2 text-[#7ee08f]" title={t.savedTitle}>● {t.saved}</span>}
+          </span>
+          <button
+            type="button"
+            onClick={() => setMapIOMode('export')}
+            title={t.yamlTitle}
+            aria-label={t.yamlAria}
+            className="h-7 px-1.5 flex items-center gap-1 rounded-[2px] border border-[#4a5275] bg-[#242a3d] hover:bg-[#323a54] text-[10px] font-mono-ss14 text-[#b8d0ff] transition-colors shrink-0"
+          >
+            <FileCode2 className="w-3.5 h-3.5" aria-hidden="true" />
+            <span className="hidden lg:inline">YAML</span>
+          </button>
+          <button
+            type="button"
+            onClick={handleClearMap}
+            disabled={counts.tiles === 0 && counts.decals === 0 && counts.entities === 0}
+            title={clearConfirm ? t.clearConfirmTitle : t.clearMap}
+            aria-label={t.clearMap}
+            className={`h-7 px-1.5 flex items-center gap-1 rounded-[2px] border text-[10px] transition-colors disabled:opacity-30 disabled:pointer-events-none ${
+              clearConfirm
+                ? 'bg-[#ab3232] border-[#ff6b6b] text-[#fff5ee]'
+                : 'bg-[#262938] hover:bg-[#4f2626] border-[#3c4059] text-[#b6bcda] hover:text-[#ffb4b4]'
+            }`}
+          >
+            <Trash2 className="w-3.5 h-3.5" aria-hidden="true" />
+            {clearConfirm && <span>{t.clearConfirm}</span>}
+          </button>
+          <span className="px-1.5 py-0.5 rounded-[2px] bg-[#13141a] border border-[#333850]">
+            {cursorCoords.x}, {cursorCoords.y}
+          </span>
+          <span className="hidden md:inline px-1.5 py-0.5 rounded-[2px] bg-[#13141a] border border-[#333850]">
+            {zoomPercent}%
+          </span>
+          <button
+            type="button"
+            onClick={() => setShowSettings(true)}
+            title={t.settingsTitle}
+            aria-label={t.settingsTitle}
+            className="h-7 w-7 flex items-center justify-center rounded-[2px] bg-[#262938] hover:bg-[#363a50] border border-[#3c4059] text-[#d8dbe8] transition-colors"
+          >
+            <Settings className="w-3.5 h-3.5" aria-hidden="true" />
+          </button>
+          <button
+            type="button"
+            onClick={() => loadIndex(true)}
+            disabled={reloading || needsSetup}
+            title={t.reloadTitle}
+            aria-label={t.reloadTitle}
+            className="h-7 w-7 flex items-center justify-center rounded-[2px] bg-[#262938] hover:bg-[#363a50] disabled:opacity-50 border border-[#3c4059] text-[#d8dbe8] transition-colors"
+          >
+            <RefreshCw className={`w-3.5 h-3.5 ${reloading ? 'animate-spin' : ''}`} aria-hidden="true" />
+          </button>
+        </div>
+      </header>
+
+      {/* Loading / Error / Setup overlays */}
+      {loading && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-[#06070c]/85 backdrop-blur-sm">
+          <div className="ss14-window px-6 py-5 rounded-[4px] flex flex-col items-center gap-3 max-w-sm text-center">
+            <Ss14LogoMark />
+            <div className="text-[14px] font-semibold text-[#fff5ee]">
+              {t.loadingTitle}
+            </div>
+            <div className="text-[12px] text-[#9fa4b8]">
+              {t.loadingDesc}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {(needsSetup || showSettings) && !loading && (
+        <SetupModal
+          isFirstRun={needsSetup}
+          initialPath={ss14Config.ss14Root}
+          initialLocale={ss14Config.locale}
+          initialLocales={ss14Config.availableLocales}
+          uiLang={uiLang}
+          onUiLangChange={setUiLang}
+          onSaved={(cfg) => {
+            setSs14Config(cfg);
+            setNeedsSetup(false);
+            setShowSettings(false);
+            loadIndex(false);
+          }}
+          onClose={needsSetup ? undefined : () => setShowSettings(false)}
+        />
+      )}
+
+      {error && !needsSetup && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-[#06070c]/85 backdrop-blur-sm p-4">
+          <div className="ss14-window px-6 py-5 rounded-[4px] flex flex-col items-center gap-3 max-w-md text-center border-[#ab3232]">
+            <div className="text-[14px] font-semibold text-[#ff9090]">{t.errorTitle}</div>
+            <div className="text-[12px] text-[#d0d3e2] font-mono-ss14 break-all">{error}</div>
+            <div className="flex gap-2">
+              <button
+                type="button"
+                onClick={() => setShowSettings(true)}
+                className="h-8 px-4 rounded-[2px] bg-[#2c2f42] hover:bg-[#3d415b] border border-[#464966] text-[12px] text-[#fff5ee]"
+              >
+                {t.openSettings}
+              </button>
+              <button
+                type="button"
+                onClick={() => loadIndex(true)}
+                className="h-8 px-4 rounded-[2px] bg-[#3a3d54] hover:bg-[#4f5373] border border-[#565b7d] text-[12px] text-[#fff5ee]"
+              >
+                {t.retry}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Floating F5 Entity Spawn Window */}
+      {index && showF5 && (
+        <EntitySpawnWindow
+          uiLang={uiLang}
+          entities={index.entities}
+          selectedId={selectedEntity?.id ?? null}
+          eraseMode={activeTool === 'erase-entity'}
+          replaceMode={replaceMode}
+          placementMode={placementMode}
+          pipeColor={pipeColor}
+          pipeLayer={pipeLayer}
+          pipeAutoShape={pipeAutoShape}
+          selectedIsPipe={Boolean(selectedEntity?.isPipe)}
+          favorites={favEntities}
+          onToggleFavorite={toggleFavEntity}
+          zIndex={f5Z}
+          onFocus={bringF5Front}
+          onClose={() => setShowF5(false)}
+          onSelect={(proto) => {
+            setSelectedEntity(proto);
+            if (proto.isPipe && proto.pipeColor) setPipeColor(proto.pipeColor);
+            setActiveTool('entity');
+          }}
+          onToggleErase={() =>
+            setActiveTool((prev) =>
+              prev === 'erase-entity' ? (selectedEntity ? 'entity' : 'none') : 'erase-entity'
+            )
+          }
+          onToggleReplace={() => setReplaceMode((v) => !v)}
+          onPlacementModeChange={setPlacementMode}
+          onPipeColorChange={setPipeColor}
+          onPipeLayerChange={setPipeLayer}
+          onTogglePipeAutoShape={() => setPipeAutoShape((v) => !v)}
+        />
+      )}
+
+      {/* Floating F6 Tile Spawn Window */}
+      {index && showF6 && (
+        <TileSpawnWindow
+          uiLang={uiLang}
+          tiles={index.tiles}
+          selectedId={selectedTile?.id ?? null}
+          eraseMode={activeTool === 'erase-tile'}
+          brushSize={tileBrushSize}
+          favorites={favTiles}
+          onToggleFavorite={toggleFavTile}
+          zIndex={f6Z}
+          onFocus={bringF6Front}
+          onClose={() => setShowF6(false)}
+          onSelect={(tile) => {
+            setSelectedTile(tile);
+            setActiveTool('tile');
+          }}
+          onToggleErase={() =>
+            setActiveTool((prev) =>
+              prev === 'erase-tile' ? (selectedTile ? 'tile' : 'none') : 'erase-tile'
+            )
+          }
+          onBrushSizeChange={setTileBrushSize}
+        />
+      )}
+
+      {/* Floating F8 Decal Spawn Window */}
+      {index && showF8 && (
+        <DecalSpawnWindow
+          uiLang={uiLang}
+          decals={index.decals}
+          palettes={index.palettes}
+          selectedId={selectedDecal?.id ?? null}
+          eraseMode={activeTool === 'erase-decal'}
+          decalColor={decalColor}
+          decalUseColor={decalUseColor}
+          decalSnap={decalSnap}
+          decalAngle={decalAngle}
+          decalZIndex={decalZIndex}
+          decalCleanable={decalCleanable}
+          favorites={favDecals}
+          onToggleFavorite={toggleFavDecal}
+          zIndex={f8Z}
+          onFocus={bringF8Front}
+          onClose={() => setShowF8(false)}
+          onSelect={(dec) => {
+            setSelectedDecal(dec);
+            if (dec.defaultCustomColor) setDecalUseColor(true);
+            setActiveTool('decal');
+          }}
+          onToggleErase={() =>
+            setActiveTool((prev) =>
+              prev === 'erase-decal' ? (selectedDecal ? 'decal' : 'none') : 'erase-decal'
+            )
+          }
+          onColorChange={setDecalColor}
+          onToggleUseColor={() => setDecalUseColor((v) => !v)}
+          onToggleSnap={() => setDecalSnap((v) => !v)}
+          onAngleChange={setDecalAngle}
+          onZIndexChange={setDecalZIndex}
+          onToggleCleanable={() => setDecalCleanable((v) => !v)}
+        />
+      )}
+
+      {/* Floating F9 Mapping Tools Window */}
+      {index && showF9 && (
+        <ToolsWindow
+          uiLang={uiLang}
+          activeTab={toolsTab}
+          onTabChange={setToolsTab}
+          activeTool={activeTool}
+          onSetTool={setActiveTool}
+          shapeKind={shapeKind}
+          onShapeKindChange={setShapeKind}
+          shapeTarget={shapeTarget}
+          onShapeTargetChange={setShapeTarget}
+          selectedTile={selectedTile}
+          selectedEntity={selectedEntity}
+          selectedDecal={selectedDecal}
+          tileNoiseItems={tileNoiseItems}
+          onTileNoiseItemsChange={setTileNoiseItems}
+          tileNoiseDensity={tileNoiseDensity}
+          onTileNoiseDensityChange={setTileNoiseDensity}
+          tileNoiseSeed={tileNoiseSeed}
+          onTileNoiseSeedChange={setTileNoiseSeed}
+          tileProtoMap={tileProtoMap}
+          decalNoiseItems={decalNoiseItems}
+          onDecalNoiseItemsChange={setDecalNoiseItems}
+          decalNoiseDensity={decalNoiseDensity}
+          onDecalNoiseDensityChange={setDecalNoiseDensity}
+          decalNoiseSeed={decalNoiseSeed}
+          onDecalNoiseSeedChange={setDecalNoiseSeed}
+          decalNoiseRotMode={decalNoiseRotMode}
+          onDecalNoiseRotModeChange={setDecalNoiseRotMode}
+          decalProtoMap={decalProtoMap}
+          decalColor={decalColor}
+          decalUseColor={decalUseColor}
+          hasSelection={Boolean(selectionRect)}
+          selectionCounts={selectionCounts}
+          clipboard={clipboard}
+          onCopySelection={copySelectionToClipboard}
+          onCutSelection={cutSelectionToClipboard}
+          onDeleteSelection={deleteSelectionContents}
+          onClearSelection={() => setSelectionRect(null)}
+          onRotateClipboard={rotateClipboard}
+          copiedComp={copiedComp}
+          compApplyMask={compApplyMask}
+          onCompApplyMaskChange={setCompApplyMask}
+          layers={layers}
+          onLayersChange={setLayers}
+          grids={gridsSummary}
+          activeGridUid={activeGridUid}
+          onSelectGrid={handleSelectGrid}
+          onAddGrid={handleAddGrid}
+          onAutoSplitGrids={handleAutoSplitGrids}
+          onUpdateGrid={handleUpdateGrid}
+          onDeleteGrid={handleDeleteGrid}
+          zIndex={f9Z}
+          onFocus={bringF9Front}
+          onClose={() => setShowF9(false)}
+        />
+      )}
+
+      {/* SS14 YAML v7 Export / Import Modal */}
+      {index && mapIOMode && (
+        <MapIOModal
+          uiLang={uiLang}
+          mode={mapIOMode}
+          onModeChange={setMapIOMode}
+          grids={(() => {
+            flushActiveGridToList();
+            return gridsListRef.current;
+          })()}
+          activeGridUid={activeGridUid}
+          entityProtos={entityProtoMap}
+          tileProtos={tileProtoMap}
+          onImportComplete={handleImportMapComplete}
+          onClose={() => setMapIOMode(null)}
+        />
+      )}
+
+      {/* Active Tool Status Chip (bottom-center/right, out of F5's way) */}
+      <div className="fixed bottom-3 right-3 z-30 flex items-center gap-2 px-3 py-1.5 rounded-[3px] bg-[#1b1c22]/90 border border-[#383c54] backdrop-blur-md text-[11px] text-[#cfd4e8] max-w-[90vw]">
+        {activeTool === 'entity' && selectedEntity ? (
+          <>
+            <EntityIcon proto={selectedEntity} size={22} />
+            <span className="font-medium text-[#fff5ee] truncate max-w-[200px]">{selectedEntity.name}</span>
+            <span className="text-[#8d93b0] hidden sm:inline">· {t.rotLabels[rotation]}</span>
+          </>
+        ) : activeTool === 'decal' && selectedDecal ? (
+          <>
+            <DecalIcon
+              decal={selectedDecal}
+              color={decalUseColor || selectedDecal.defaultCustomColor ? decalColor : '#FFFFFF'}
+              size={22}
+            />
+            <span className="font-medium font-mono-ss14 text-[#fff5ee] truncate max-w-[200px]">{selectedDecal.id}</span>
+            <span className="text-[#8d93b0] font-mono-ss14">{decalAngle}° · Z:{decalZIndex}</span>
+          </>
+        ) : activeTool === 'tile' && selectedTile ? (
+          <>
+            <TileIcon tile={selectedTile} size={22} />
+            <span className="font-medium text-[#fff5ee] truncate max-w-[200px]">{selectedTile.name}</span>
+            <span className="text-[#8d93b0] font-mono-ss14">{tileBrushSize}×{tileBrushSize}</span>
+          </>
+        ) : activeTool === 'erase-decal' ? (
+          <span className="text-[#ff9c9c] font-medium">{t.statusEraseDecal}</span>
+        ) : activeTool === 'erase-entity' ? (
+          <span className="text-[#ff9c9c] font-medium">{t.statusEraseEntity}</span>
+        ) : activeTool === 'erase-tile' ? (
+          <span className="text-[#ff9c9c] font-medium">{t.statusEraseTile}</span>
+        ) : activeTool === 'pick' ? (
+          <span className="text-[#91e8a1] font-medium">{t.statusPick}</span>
+        ) : activeTool === 'shape' ? (
+          <span className="text-[#a8c8ff] font-medium">{t.statusShape}</span>
+        ) : activeTool === 'flood-fill' ? (
+          <span className="text-[#ffd966] font-medium">{t.statusFlood}</span>
+        ) : activeTool === 'tile-noise' ? (
+          <span className="text-[#ffd966] font-medium">{t.statusTileNoise}</span>
+        ) : activeTool === 'decal-noise' ? (
+          <span className="text-[#8dd4ff] font-medium">{t.statusDecalNoise}</span>
+        ) : activeTool === 'select' ? (
+          <span className="text-[#ffd966] font-medium">{t.statusSelect}</span>
+        ) : activeTool === 'paste' && clipboard ? (
+          <span className="text-[#91e8a1] font-medium">{t.statusPaste(clipboard.width, clipboard.height)}</span>
+        ) : activeTool === 'comp-copy' ? (
+          <span className="text-[#8dd4ff] font-medium">{t.statusCompCopy}</span>
+        ) : activeTool === 'comp-apply' ? (
+          <span className="text-[#91e8a1] font-medium">{t.statusCompApply}</span>
+        ) : (
+          <span className="text-[#9fa4b8]">
+            {t.statusIdle}
+          </span>
+        )}
+      </div>
+    </div>
+  );
+}

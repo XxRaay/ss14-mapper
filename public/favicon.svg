@@ -1,0 +1,15 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" fill="none">
+  <style>
+    .frame { stroke: #1e1e22; }
+    .grid { stroke: #a88b5e; }
+    .core { fill: #a88b5e; }
+    @media (prefers-color-scheme: dark) {
+      .frame { stroke: #fff5ee; }
+      .grid { stroke: #a88b5e; }
+      .core { fill: #e6b812; }
+    }
+  </style>
+  <rect class="frame" x="4" y="4" width="24" height="24" rx="4" stroke-width="2" />
+  <path class="grid" d="M16 4v24M4 16h24" stroke-width="1.5" stroke-opacity="0.7" />
+  <rect class="core" x="12" y="12" width="8" height="8" rx="1.5" />
+</svg>
