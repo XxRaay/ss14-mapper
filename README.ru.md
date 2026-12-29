@@ -1,6 +1,6 @@
 # SS14 Маппер
 
-[![CI](https://img.shields.io/github/actions/workflow/status/OWNER/ss14-mapper/ci.yml?branch=main&label=CI)](.github/workflows/ci.yml)
+[![CI](https://img.shields.io/github/actions/workflow/status/XxRaay/ss14-mapper/ci.yml?branch=main&label=CI)](.github/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
 > **Язык:** [English](README.md) | Русский
@@ -12,7 +12,7 @@
 ## Быстрый старт
 
 ```bash
-git clone https://github.com/OWNER/ss14-mapper.git
+git clone https://github.com/XxRaay/ss14-mapper.git
 cd ss14-mapper
 npm install
 npm run dev

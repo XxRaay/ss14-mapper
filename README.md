@@ -1,6 +1,6 @@
 # SS14 Mapper
 
-[![CI](https://img.shields.io/github/actions/workflow/status/OWNER/ss14-mapper/ci.yml?branch=main&label=CI)](.github/workflows/ci.yml)
+[![CI](https://img.shields.io/github/actions/workflow/status/XxRaay/ss14-mapper/ci.yml?branch=main&label=CI)](.github/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
 > **Language:** English | [Русский](README.ru.md)
@@ -12,7 +12,7 @@ A fast, standalone **web-based map editor for Space Station 14** that loads prot
 ## Quick Start
 
 ```bash
-git clone https://github.com/OWNER/ss14-mapper.git
+git clone https://github.com/XxRaay/ss14-mapper.git
 cd ss14-mapper
 npm install
 npm run dev
