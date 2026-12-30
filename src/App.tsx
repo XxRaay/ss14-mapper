@@ -225,6 +225,7 @@ export default function App() {
   const [copiedAccess, setCopiedAccess] = useState<string[][] | null>(null);
   const mapRestoredRef = useRef(false);
   const restoreStartedRef = useRef(false);
+  const mapExtraComponentsRef = useRef<Record<string, any>[] | undefined>(undefined);
   const worldVersionRef = useRef(1);
 
   // Multi-grid management (starts truly empty with 0 grids, matching SS14 empty map!)
@@ -499,6 +500,7 @@ export default function App() {
     activeGridUidRef,
     nextUidRef,
     nextDecalUidRef,
+    mapExtraComponentsRef,
     flushActiveGridToList,
     mapRestoredRef,
   });
@@ -641,6 +643,7 @@ export default function App() {
     entitiesRef.current = [];
     entityByTileRef.current.clear();
     gridsListRef.current = [];
+    mapExtraComponentsRef.current = undefined;
     setActiveGridUid(0);
     activeGridUidRef.current = 0;
     refreshGridsSummary();
@@ -918,6 +921,7 @@ export default function App() {
       setHistorySizes({ undo: 0, redo: 0 });
       refreshGridsSummary();
 
+      mapExtraComponentsRef.current = result.category === 'Map' ? result.mapExtraComponents : undefined;
       if (result.category === 'Map') {
         const nextParallaxId = result.parallaxId || 'Default';
         setActiveParallaxId(nextParallaxId);
@@ -1013,6 +1017,7 @@ export default function App() {
             const restored = await restoreSavedMap();
             if (restored && restored.grids.length > 0) {
               gridsListRef.current = restored.grids;
+              mapExtraComponentsRef.current = restored.mapExtraComponents;
               const active = restored.grids.find((g) => g.uid === restored.activeGridUid) ?? restored.grids[0];
               activeGridUidRef.current = active.uid;
               setActiveGridUid(active.uid);
@@ -3229,6 +3234,7 @@ export default function App() {
           })()}
           activeGridUid={activeGridUid}
           activeParallaxId={activeParallaxId}
+          mapExtraComponents={mapExtraComponentsRef.current}
           linkedPortsFormat={index.linkedPortsFormat}
           decalFormat={index.decalFormat}
           entityProtos={entityProtoMap}

@@ -21,6 +21,7 @@ interface MapIOModalProps {
   grids: SerializedGridData[];
   activeGridUid: number;
   activeParallaxId?: string;
+  mapExtraComponents?: Record<string, any>[];
   linkedPortsFormat?: LinkedPortsFormat;
   decalFormat?: DecalStorageFormat;
   entityProtos: Map<string, EntityProto>;
@@ -36,6 +37,7 @@ export function MapIOModal({
   grids,
   activeGridUid,
   activeParallaxId,
+  mapExtraComponents,
   linkedPortsFormat,
   decalFormat,
   entityProtos,
@@ -70,12 +72,13 @@ export function MapIOModal({
       fixGridAtmos: fixAtmosExport,
       includeMapEntity: category === 'Map',
       parallaxId: activeParallaxId,
+      mapExtraComponents: category === 'Map' ? mapExtraComponents : undefined,
       linkedPortsFormat,
       decalFormat,
       entityProtos,
       tileProtos,
     });
-  }, [mode, grids, activeGridUid, category, fixAtmosExport, activeParallaxId, linkedPortsFormat, decalFormat, entityProtos, tileProtos]);
+  }, [mode, grids, activeGridUid, category, fixAtmosExport, activeParallaxId, mapExtraComponents, linkedPortsFormat, decalFormat, entityProtos, tileProtos]);
 
   const importPreview = useMemo(() => {
     if (mode !== 'import' || !importText.trim()) return { result: null as ImportResult | null, error: null as string | null };

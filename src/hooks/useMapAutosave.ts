@@ -14,6 +14,7 @@ interface UseMapAutosaveArgs {
   activeGridUidRef: MutableRefObject<number>;
   nextUidRef: MutableRefObject<number>;
   nextDecalUidRef: MutableRefObject<number>;
+  mapExtraComponentsRef?: MutableRefObject<Record<string, any>[] | undefined>;
   flushActiveGridToList: () => void;
   mapRestoredRef: MutableRefObject<boolean>;
 }
@@ -23,6 +24,7 @@ export function useMapAutosave({
   activeGridUidRef,
   nextUidRef,
   nextDecalUidRef,
+  mapExtraComponentsRef,
   flushActiveGridToList,
   mapRestoredRef,
 }: UseMapAutosaveArgs) {
@@ -49,7 +51,8 @@ export function useMapAutosave({
         activeGridUidRef.current,
         gridsListRef.current,
         nextUidRef.current,
-        nextDecalUidRef.current
+        nextDecalUidRef.current,
+        mapExtraComponentsRef?.current
       );
       void saveMapToStorage(payload).then((res) => {
         if (res.ok) {
@@ -66,7 +69,7 @@ export function useMapAutosave({
       if (typeof ric === 'function') ric(runSave, { timeout: 1500 });
       else runSave();
     }, 1200);
-  }, [mapRestoredRef, flushActiveGridToList, activeGridUidRef, gridsListRef, nextUidRef, nextDecalUidRef]);
+  }, [mapRestoredRef, flushActiveGridToList, activeGridUidRef, gridsListRef, nextUidRef, nextDecalUidRef, mapExtraComponentsRef]);
 
   const restoreSavedMap = useCallback(async (): Promise<RestoredMapState | null> => {
     return loadSavedMapFromStorage();

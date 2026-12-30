@@ -220,6 +220,8 @@ export type PlacementModeOption =
 export interface PlacedTile {
   id: string; // TileProto id
   variant: number;
+  flags?: number; // uint8 SS14 tile flags byte (offset +4)
+  rotation?: number; // uint8 SS14 tile rotation byte (offset +6, 0..3)
 }
 
 export interface PlacedEntity {
@@ -309,6 +311,7 @@ export interface SerializedGridData extends MapGridMeta {
   // Lossless SS14 YAML round-trip metadata (preserved when importing real maps)
   origUid?: number;
   extraComponents?: Record<string, any>[];
+  rawAtmos?: Record<string, any>;
   childEntities?: PreservedChildEntity[];
 }
 

@@ -801,6 +801,123 @@ entities:
     assert.equal(paperComp?.content, paperText);
   });
 
+  it('preserves map entity components, tile flags/rotation bytes, custom Gravity, and raw GridAtmosphere when fixGridAtmos=false', () => {
+    const tilesBuf = Buffer.alloc(256 * 7);
+    // Tile (0,0): typeId=1 (FloorSteel), flags=2, variant=3, rotation=3
+    tilesBuf.writeUInt32LE(1, 0);
+    tilesBuf[4] = 2;
+    tilesBuf[5] = 3;
+    tilesBuf[6] = 3;
+    // Tile (1,0): typeId=1 (FloorSteel), flags=0, variant=1, rotation=2
+    tilesBuf.writeUInt32LE(1, 7);
+    tilesBuf[7 + 4] = 0;
+    tilesBuf[7 + 5] = 1;
+    tilesBuf[7 + 6] = 2;
+    const b64 = tilesBuf.toString('base64');
+
+    const yaml = `
+meta:
+  format: 7
+  category: Map
+maps:
+- 1
+grids:
+- 2
+tilemap:
+  0: Space
+  1: FloorSteel
+entities:
+- proto: ""
+  entities:
+  - uid: 1
+    components:
+    - type: MetaData
+    - type: Transform
+    - type: Map
+      mapPaused: True
+    - type: GridTree
+    - type: Broadphase
+    - type: OccluderTree
+    - type: MapLight
+      ambientLightColor: '#112233FF'
+    - type: MapAtmosphere
+      space: False
+      mixture:
+        volume: 2500
+        immutable: True
+        temperature: 293.15
+    - type: FTLDestination
+      whitelist:
+        tags:
+        - Syndicate
+  - uid: 2
+    components:
+    - type: MetaData
+      name: TestGrid
+    - type: Transform
+      parent: 1
+    - type: MapGrid
+      chunks:
+        0,0:
+          ind: 0,0
+          tiles: ${b64}
+          version: 7
+    - type: Gravity
+      gravityShakeSound: !type:SoundPathSpecifier
+        path: /Audio/Effects/custom.ogg
+      inherent: True
+      enabled: True
+    - type: GridAtmosphere
+      version: 2
+      data:
+        chunkSize: 4
+        uniqueMixes:
+        - volume: 2500
+          temperature: 300
+          moles:
+            Oxygen: 55
+        tiles:
+          0,0:
+            0: 65535
+`;
+
+    const imp = importSS14MapYaml(yaml, { entityProtos, tileProtos, fixGridAtmos: true });
+    assert.equal(imp.warnings.length, 0);
+    assert.equal(imp.stats.atmosTiles, 16);
+    assert.deepEqual(imp.grids[0].tiles.get('0,0'), { id: 'FloorSteel', variant: 3, flags: 2, rotation: 3 });
+    assert.deepEqual(imp.grids[0].tiles.get('1,0'), { id: 'FloorSteel', variant: 1, rotation: 2 });
+    assert.ok(imp.mapExtraComponents?.some((c) => c.type === 'MapLight'));
+    assert.ok(imp.mapExtraComponents?.some((c) => c.type === 'MapAtmosphere'));
+    assert.ok(imp.mapExtraComponents?.some((c) => c.type === 'FTLDestination'));
+
+    const exp = exportSS14MapYaml(imp.grids, {
+      category: 'Map',
+      mapExtraComponents: imp.mapExtraComponents,
+      fixGridAtmos: false,
+      entityProtos,
+      tileProtos,
+    });
+    assert.equal(exp.stats.atmosTiles, 16);
+    assert.ok(exp.yaml.includes('type: MapLight'));
+    assert.ok(exp.yaml.includes('type: MapAtmosphere'));
+    assert.ok(exp.yaml.includes('type: FTLDestination'));
+    assert.ok(exp.yaml.includes('inherent: True'));
+    assert.ok(exp.yaml.includes('enabled: True'));
+    assert.ok(exp.yaml.includes('/Audio/Effects/custom.ogg'));
+    assert.ok(exp.yaml.includes('temperature: 300'));
+    assert.ok(exp.yaml.includes('65535'));
+    assert.equal((exp.yaml.match(/type: Gravity/g) ?? []).length, 1);
+    assert.equal((exp.yaml.match(/type: GridAtmosphere/g) ?? []).length, 1);
+
+    const re = importSS14MapYaml(exp.yaml, { entityProtos, tileProtos, fixGridAtmos: false });
+    assert.deepEqual(re.grids[0].tiles.get('0,0'), { id: 'FloorSteel', variant: 3, flags: 2, rotation: 3 });
+    assert.deepEqual(re.grids[0].tiles.get('1,0'), { id: 'FloorSteel', variant: 1, rotation: 2 });
+    assert.equal(re.stats.atmosTiles, 16);
+    assert.ok(re.mapExtraComponents?.some((c) => c.type === 'MapLight'));
+    assert.ok(re.mapExtraComponents?.some((c) => c.type === 'MapAtmosphere'));
+    assert.ok(re.mapExtraComponents?.some((c) => c.type === 'FTLDestination'));
+  });
+
   const ss14Root = process.env.SS14_ROOT || '';
   const plasmaPath = ss14Root ? `${ss14Root}/Resources/Maps/plasma.yml` : '';
   it('reads real SS14 map parallax from plasma.yml', { skip: !plasmaPath || !fs.existsSync(plasmaPath) }, () => {

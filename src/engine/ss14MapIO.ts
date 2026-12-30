@@ -168,6 +168,7 @@ export interface ExportOptions {
   fixGridAtmos?: boolean;
   includeMapEntity?: boolean;
   parallaxId?: string;
+  mapExtraComponents?: Record<string, any>[];
   linkedPortsFormat?: LinkedPortsFormat;
   decalFormat?: DecalStorageFormat;
   entityProtos: Map<string, EntityProto>;
@@ -178,6 +179,7 @@ export interface ImportResult {
   format: number;
   category: string;
   parallaxId?: string;
+  mapExtraComponents?: Record<string, any>[];
   linkedPortsFormat?: LinkedPortsFormat;
   decalFormat?: DecalStorageFormat;
   grids: SerializedGridData[];
@@ -244,6 +246,16 @@ function modPos(a: number, b: number): number {
   return ((a % b) + b) % b;
 }
 
+const STANDARD_MAP_COMPS = new Set([
+  'MetaData',
+  'Transform',
+  'Map',
+  'GridTree',
+  'Broadphase',
+  'OccluderTree',
+  'Parallax',
+]);
+
 const STANDARD_GRID_COMPS = new Set([
   'MetaData',
   'Transform',
@@ -256,12 +268,30 @@ const STANDARD_GRID_COMPS = new Set([
   'Shuttle',
   'ImplicitRoof',
   'GridPathfinding',
-  'Gravity',
   'DecalGrid',
   'GridAtmosphere',
   'GasTileOverlay',
   'RadiationGridResistance',
 ]);
+
+function countAtmosTiles(atmosComp: Record<string, any> | undefined): { atmosTiles: number; atmosChunks: number } {
+  if (!atmosComp) return { atmosTiles: 0, atmosChunks: 0 };
+  const version = Number(atmosComp.version ?? 1);
+  const chunkData = version === 2 ? atmosComp.data?.tiles : atmosComp.tiles;
+  if (!chunkData || typeof chunkData !== 'object') return { atmosTiles: 0, atmosChunks: 0 };
+  const cs = Number(atmosComp.data?.chunkSize ?? SS14_ATMOS_CHUNK_SIZE);
+  let atmosTiles = 0;
+  let atmosChunks = 0;
+  for (const cObj of Object.values(chunkData) as any[]) {
+    if (!cObj || typeof cObj !== 'object') continue;
+    atmosChunks++;
+    for (const mask of Object.values(cObj)) {
+      const m = Number(mask) >>> 0;
+      for (let b = 0; b < cs * cs; b++) if (m & (1 << b)) atmosTiles++;
+    }
+  }
+  return { atmosTiles, atmosChunks };
+}
 
 function preprocessSS14MapYaml(text: string): string {
   const clean = text.charCodeAt(0) === 0xfeff ? text.slice(1) : text;
@@ -886,6 +916,13 @@ export function exportSS14MapYaml(
       out.push(`    - type: Parallax`);
       out.push(`      parallax: ${emitYamlScalar(options.parallaxId)}`);
     }
+    if (options.mapExtraComponents && options.mapExtraComponents.length > 0) {
+      for (const comp of options.mapExtraComponents) {
+        if (!comp || !comp.type || STANDARD_MAP_COMPS.has(comp.type)) continue;
+        const remapped = remapComponentUids(comp, origUidRemap);
+        if (remapped) emitYamlLines([remapped], 4, out);
+      }
+    }
   }
 
   // Every Grid Entity
@@ -923,9 +960,9 @@ export function exportSS14MapYaml(
       const off = (lx + ly * SS14_CHUNK_SIZE) * 7;
       const dv = new DataView(buf.buffer);
       dv.setUint32(off, tid, true);
-      buf[off + 4] = 0; // flags
+      buf[off + 4] = (t.flags ?? 0) & 0xff; // flags
       buf[off + 5] = t.variant & 0xff; // variant
-      buf[off + 6] = 0; // rotation
+      buf[off + 6] = (t.rotation ?? 0) & 0xff; // rotation
     }
 
     totalChunks += chunks.size;
@@ -957,9 +994,12 @@ export function exportSS14MapYaml(
     }
     out.push(`    - type: ImplicitRoof`);
     out.push(`    - type: GridPathfinding`);
-    out.push(`    - type: Gravity`);
-    out.push(`      gravityShakeSound: !type:SoundPathSpecifier`);
-    out.push(`        path: /Audio/Effects/alert.ogg`);
+    const hasCustomGravity = Boolean(g.extraComponents?.some((c) => c?.type === 'Gravity'));
+    if (!hasCustomGravity) {
+      out.push(`    - type: Gravity`);
+      out.push(`      gravityShakeSound: !type:SoundPathSpecifier`);
+      out.push(`        path: /Audio/Effects/alert.ogg`);
+    }
 
     // DecalGrid v2 (legacy format; upstream DecalChunk entities are emitted below under proto "")
     if (decalFormat === 'DecalGrid') {
@@ -974,12 +1014,17 @@ export function exportSS14MapYaml(
       }
     }
 
-    // GridAtmosphere v2 (fixed exact 4x4 bitmasks!)
+    // GridAtmosphere v2 (fixed exact 4x4 bitmasks, or preserve original rawAtmos verbatim!)
     if (g.hasAtmos && fixGridAtmos) {
       const atm = buildGridAtmosBlock(g, options.entityProtos, options.tileProtos);
       totalAtmosTiles += atm.atmosTiles;
       totalAtmosChunks += atm.atmosChunks;
       out.push(...atm.lines);
+    } else if (g.hasAtmos && g.rawAtmos) {
+      const stats = countAtmosTiles(g.rawAtmos);
+      totalAtmosTiles += stats.atmosTiles;
+      totalAtmosChunks += stats.atmosChunks;
+      emitYamlLines([g.rawAtmos], 4, out);
     } else if (g.hasAtmos) {
       out.push(`    - type: GridAtmosphere`);
       out.push(`      version: 2`);
@@ -1147,11 +1192,12 @@ export function importSS14MapYaml(
 
   const entGroups = Array.isArray(doc.entities) ? doc.entities : [];
 
-  // Extract Map-level Parallax component (if present on Map entity)
+  // Extract Map-level Parallax and any non-template Map entity components (MapLight, MapAtmosphere, FTLDestination, etc.)
   const mapUids = new Set<number>(
     Array.isArray(doc.maps) ? doc.maps.map((v: any) => Number(v)).filter(Number.isFinite) : []
   );
   let parallaxId: string | undefined;
+  let mapExtraComponents: Record<string, any>[] | undefined;
   for (const grp of entGroups) {
     if (!grp || typeof grp !== 'object') continue;
     const list = Array.isArray(grp.entities) ? grp.entities : [];
@@ -1160,13 +1206,19 @@ export function importSS14MapYaml(
       const comps = ent.components as Record<string, any>[];
       const isMapEnt = mapUids.has(Number(ent.uid)) || comps.some((c) => c?.type === 'Map');
       if (!isMapEnt) continue;
-      const pComp = comps.find((c) => c?.type === 'Parallax');
-      if (pComp && typeof pComp.parallax === 'string' && pComp.parallax.trim()) {
-        parallaxId = pComp.parallax.trim();
-        break;
+      if (!parallaxId) {
+        const pComp = comps.find((c) => c?.type === 'Parallax');
+        if (pComp && typeof pComp.parallax === 'string' && pComp.parallax.trim()) {
+          parallaxId = pComp.parallax.trim();
+        }
       }
+      if (!mapExtraComponents && !comps.some((c) => c?.type === 'MapGrid')) {
+        const extras = comps.filter((c) => c?.type && !STANDARD_MAP_COMPS.has(c.type));
+        if (extras.length > 0) mapExtraComponents = extras;
+      }
+      break;
     }
-    if (parallaxId) break;
+    if (parallaxId || mapExtraComponents) break;
   }
 
   // Pass 1: find all MapGrid entities
@@ -1205,12 +1257,17 @@ export function importSS14MapYaml(
             const tid = dv.getUint32(off, true);
             const tileName = tilemap.get(tid);
             if (!tileName || tileName === 'Space') continue;
+            const flags = raw[off + 4] ?? 0;
             const variant = raw[off + 5] ?? 0;
+            const rotation = stride === 7 ? (raw[off + 6] ?? 0) : 0;
             const lx = i % SS14_CHUNK_SIZE;
             const ly = Math.floor(i / SS14_CHUNK_SIZE);
             const tx = cx * SS14_CHUNK_SIZE + lx;
             const ty = cy * SS14_CHUNK_SIZE + ly;
-            tiles.set(tileKey(tx, ty), { id: tileName, variant });
+            const tile: PlacedTile = { id: tileName, variant };
+            if (flags !== 0) tile.flags = flags;
+            if (rotation !== 0) tile.rotation = rotation;
+            tiles.set(tileKey(tx, ty), tile);
           }
         }
       }
@@ -1223,18 +1280,10 @@ export function importSS14MapYaml(
       }
 
       if (atmosComp) {
-        const version = Number(atmosComp.version ?? 1);
-        const chunkData = version === 2 ? atmosComp.data?.tiles : atmosComp.tiles;
-        if (chunkData && typeof chunkData === 'object' && Object.keys(chunkData).length > 0) {
+        const stats = countAtmosTiles(atmosComp);
+        if (stats.atmosChunks > 0) {
           hadAtmos = true;
-          const cs = Number(atmosComp.data?.chunkSize ?? 4);
-          for (const cObj of Object.values(chunkData) as any[]) {
-            if (!cObj || typeof cObj !== 'object') continue;
-            for (const mask of Object.values(cObj)) {
-              let m = Number(mask) >>> 0;
-              for (let b = 0; b < cs * cs; b++) if (m & (1 << b)) atmosTiles++;
-            }
-          }
+          atmosTiles += stats.atmosTiles;
         }
       }
 
@@ -1253,6 +1302,7 @@ export function importSS14MapYaml(
         decals,
         entities: [],
         extraComponents: extraComponents.length > 0 ? extraComponents : undefined,
+        rawAtmos: atmosComp ?? undefined,
         childEntities: [],
       });
     }
@@ -1427,6 +1477,7 @@ export function importSS14MapYaml(
     format,
     category,
     parallaxId,
+    mapExtraComponents,
     linkedPortsFormat: detectedLinkedPortsFormat,
     decalFormat: detectedDecalFormat,
     grids,

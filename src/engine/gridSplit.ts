@@ -167,9 +167,10 @@ export function splitGridIntoConnectedIslands(
         tiles,
         decals: [],
         entities: [],
-        // Preserve station metadata / docking joints / container contents on the primary island
+        // Preserve station metadata / docking joints / rawAtmos / container contents on the primary island
         origUid: i === 0 ? g.origUid : undefined,
         extraComponents: i === 0 ? g.extraComponents : undefined,
+        rawAtmos: i === 0 ? g.rawAtmos : undefined,
         childEntities: i === 0 ? g.childEntities : undefined,
       };
     });

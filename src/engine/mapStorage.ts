@@ -21,6 +21,7 @@ export interface SavedGridV2 {
   entities: PlacedEntity[];
   origUid?: number;
   extraComponents?: Record<string, any>[];
+  rawAtmos?: Record<string, any>;
   childEntities?: PreservedChildEntity[];
 }
 
@@ -30,6 +31,7 @@ export interface SavedMapV2 {
   grids: SavedGridV2[];
   nextUid: number;
   nextDecalUid: number;
+  mapExtraComponents?: Record<string, any>[];
 }
 
 export interface RestoredMapState {
@@ -37,6 +39,7 @@ export interface RestoredMapState {
   grids: SerializedGridData[];
   nextUid: number;
   nextDecalUid: number;
+  mapExtraComponents?: Record<string, any>[];
 }
 
 export interface MapSaveResult {
@@ -72,9 +75,10 @@ export function serializeSavedMap(
   activeGridUid: number,
   grids: SerializedGridData[],
   nextUid: number,
-  nextDecalUid: number
+  nextDecalUid: number,
+  mapExtraComponents?: Record<string, any>[]
 ): SavedMapV2 {
-  return {
+  const saved: SavedMapV2 = {
     v: 2,
     activeGridUid,
     grids: grids.map((g) => {
@@ -92,12 +96,17 @@ export function serializeSavedMap(
       };
       if (g.origUid !== undefined) entry.origUid = g.origUid;
       if (g.extraComponents && g.extraComponents.length > 0) entry.extraComponents = g.extraComponents;
+      if (g.rawAtmos) entry.rawAtmos = g.rawAtmos;
       if (g.childEntities && g.childEntities.length > 0) entry.childEntities = g.childEntities;
       return entry;
     }),
     nextUid,
     nextDecalUid,
   };
+  if (mapExtraComponents && mapExtraComponents.length > 0) {
+    saved.mapExtraComponents = mapExtraComponents;
+  }
+  return saved;
 }
 
 export function deserializeSavedMap(saved: unknown): RestoredMapState | null {
@@ -120,6 +129,7 @@ export function deserializeSavedMap(saved: unknown): RestoredMapState | null {
       };
       if (typeof g.origUid === 'number' && Number.isFinite(g.origUid)) grid.origUid = g.origUid;
       if (Array.isArray(g.extraComponents) && g.extraComponents.length > 0) grid.extraComponents = g.extraComponents;
+      if (g.rawAtmos && typeof g.rawAtmos === 'object') grid.rawAtmos = g.rawAtmos;
       if (Array.isArray(g.childEntities) && g.childEntities.length > 0) grid.childEntities = g.childEntities;
       return grid;
     });
@@ -129,6 +139,9 @@ export function deserializeSavedMap(saved: unknown): RestoredMapState | null {
       grids,
       nextUid: Number(obj.nextUid) || active.entities.length + 1,
       nextDecalUid: Number(obj.nextDecalUid) || active.decals.length + 1,
+      ...(Array.isArray(obj.mapExtraComponents) && obj.mapExtraComponents.length > 0
+        ? { mapExtraComponents: obj.mapExtraComponents }
+        : {}),
     };
   }
 
