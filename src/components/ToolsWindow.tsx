@@ -1234,15 +1234,6 @@ export function ToolsWindow(props: ToolsWindowProps) {
                           <Wind className="w-3 h-3 text-[#52b4e9]" aria-hidden="true" />
                           <span>Atmos</span>
                         </label>
-                        <label className="flex items-center gap-1 cursor-pointer" title={t.gridShuttleTitle}>
-                          <input
-                            type="checkbox"
-                            checked={g.isShuttle}
-                            onChange={() => props.onUpdateGrid(g.uid, { isShuttle: !g.isShuttle })}
-                            className="accent-[#3e6c45]"
-                          />
-                          <span>{t.shuttle}</span>
-                        </label>
                       </div>
                     </div>
                     <div className="flex items-center gap-1.5 text-[10px] text-[#9fa4b8] font-mono-ss14">

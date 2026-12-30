@@ -316,8 +316,6 @@ const RU = {
   deleteGrid: 'Удалить грид',
   gridCounts: (t: number, d: number, e: number) => `т:${t} д:${d} с:${e}`,
   gridAtmosTitle: 'Применить fixgridatmos при сохранении',
-  gridShuttleTitle: 'Добавить компонент Shuttle',
-  shuttle: 'Шаттл',
   gridsHint: 'Как в RobustToolbox: тайл в пустом космосе сразу создаёт новый грид, стирание мостика разделяет его, а стыковка тайлом склеивает два грида в один.',
   // Map IO Modal
   mapIoTitle: 'Экспорт / импорт карт SS14 (.yml v7)',
@@ -662,8 +660,6 @@ const EN: typeof RU = {
   deleteGrid: 'Delete grid',
   gridCounts: (t: number, d: number, e: number) => `t:${t} d:${d} e:${e}`,
   gridAtmosTitle: 'Run fixgridatmos on save',
-  gridShuttleTitle: 'Add Shuttle component',
-  shuttle: 'Shuttle',
   gridsHint: 'Matches RobustToolbox: a tile placed in empty space creates a new grid immediately, erasing a bridge splits it, and bridging two grids merges them into one.',
   // Map IO Modal
   mapIoTitle: 'Export / Import SS14 Maps (.yml v7)',
