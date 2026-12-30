@@ -142,6 +142,7 @@ interface ToolsWindowProps {
   onToggleAutoMergeOnBridge: () => void;
   onUpdateGrid: (uid: number, patch: Partial<MapGridMeta>) => void;
   onDeleteGrid: (uid: number) => void;
+  onOpenGridVv?: (uid: number) => void;
   zIndex: number;
   onFocus: () => void;
   onClose: () => void;
@@ -1193,6 +1194,16 @@ export function ToolsWindow(props: ToolsWindowProps) {
                         aria-label={t.gridNameAria(g.uid)}
                         className="flex-1 min-w-0 h-6 px-1.5 text-[11px] rounded-[2px] bg-[#101117] border border-[#32364a] text-[#fff5ee] focus:outline-none focus:border-[#a88b5e]"
                       />
+                      {props.onOpenGridVv && (
+                        <button
+                          type="button"
+                          onClick={() => props.onOpenGridVv?.(g.uid)}
+                          title={t.vvGridTitle}
+                          className="h-6 px-1.5 font-mono-ss14 text-[9px] font-semibold rounded-[2px] bg-[#2a2718] hover:bg-[#3f3a20] border border-[#6e6029] text-[#ffd966] shrink-0"
+                        >
+                          VV
+                        </button>
+                      )}
                       <button
                         type="button"
                         onClick={() => props.onUpdateGrid(g.uid, { visible: !g.visible })}

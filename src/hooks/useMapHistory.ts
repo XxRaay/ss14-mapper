@@ -78,6 +78,19 @@ export function useMapHistory({
             unindexEntityFromTile(rem);
           }
         }
+      } else if (op.kind === 'entity-replace') {
+        const idx = entitiesRef.current.findIndex((e) => e.uid === op.uid);
+        if (idx >= 0) {
+          unindexEntityFromTile(entitiesRef.current[idx]);
+          const target = direction === 'undo' ? op.prev : op.next;
+          const cloned: PlacedEntity = {
+            ...target,
+            rawComponents: target.rawComponents ? JSON.parse(JSON.stringify(target.rawComponents)) : undefined,
+            missingComponents: target.missingComponents ? [...target.missingComponents] : undefined,
+          };
+          entitiesRef.current[idx] = cloned;
+          indexEntityIntoTile(cloned);
+        }
       } else if (op.kind === 'entity-update') {
         const ent = entitiesRef.current.find((e) => e.uid === op.uid);
         if (ent) {

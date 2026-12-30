@@ -398,7 +398,11 @@ function remapComponentUids(
   comp: Record<string, any>,
   uidRemap: Map<number, number>,
   linkedPortsFormat?: LinkedPortsFormat
-): Record<string, any> {
+): Record<string, any> | null {
+  const remapStrict = (v: unknown): number | null => {
+    const n = Number(v);
+    return Number.isInteger(n) && uidRemap.has(n) ? uidRemap.get(n)! : null;
+  };
   const remapOne = (v: unknown) => {
     const n = Number(v);
     return Number.isInteger(n) && uidRemap.has(n) ? uidRemap.get(n)! : v;
@@ -407,24 +411,31 @@ function remapComponentUids(
     const joints: Record<string, any> = {};
     for (const [jid, j] of Object.entries(comp.joints)) {
       if (isPlainObj(j)) {
+        const nextBodyA = j.bodyA !== undefined ? remapStrict(j.bodyA) : undefined;
+        const nextBodyB = j.bodyB !== undefined ? remapStrict(j.bodyB) : undefined;
+        if (nextBodyA === null || nextBodyB === null) continue; // drop dangling joint
         joints[jid] = {
           ...j,
-          ...(j.bodyA !== undefined ? { bodyA: remapOne(j.bodyA) } : {}),
-          ...(j.bodyB !== undefined ? { bodyB: remapOne(j.bodyB) } : {}),
+          ...(nextBodyA !== undefined ? { bodyA: nextBodyA } : {}),
+          ...(nextBodyB !== undefined ? { bodyB: nextBodyB } : {}),
         };
       } else {
         joints[jid] = j;
       }
     }
-    return { ...comp, joints };
+    return Object.keys(joints).length > 0 ? { ...comp, joints } : null;
   }
   if (comp.type === 'ContainerContainer' && isPlainObj(comp.containers)) {
     const containers: Record<string, any> = {};
     for (const [cid, c] of Object.entries(comp.containers)) {
       if (isPlainObj(c)) {
         const nextC: Record<string, any> = { ...c };
-        if (nextC.ent !== undefined && nextC.ent !== null) nextC.ent = remapOne(nextC.ent);
-        if (Array.isArray(nextC.ents)) nextC.ents = nextC.ents.map(remapOne);
+        if (nextC.ent !== undefined && nextC.ent !== null) {
+          nextC.ent = remapStrict(nextC.ent);
+        }
+        if (Array.isArray(nextC.ents)) {
+          nextC.ents = nextC.ents.map(remapStrict).filter((u): u is number => u !== null);
+        }
         containers[cid] = nextC;
       } else {
         containers[cid] = c;
@@ -432,26 +443,52 @@ function remapComponentUids(
     }
     return { ...comp, containers };
   }
+  if (comp.type === 'DeviceNetwork' && Array.isArray(comp.deviceLists)) {
+    const remapped = comp.deviceLists.map(remapStrict).filter((u): u is number => u !== null);
+    const next: Record<string, any> = { ...comp };
+    if (remapped.length > 0) next.deviceLists = remapped;
+    else delete next.deviceLists;
+    return Object.keys(next).length > 1 ? next : null;
+  }
+  if (comp.type === 'DeviceList' && Array.isArray(comp.devices)) {
+    const remapped = comp.devices.map(remapStrict).filter((u): u is number => u !== null);
+    const next: Record<string, any> = { ...comp };
+    if (remapped.length > 0) next.devices = remapped;
+    else delete next.devices;
+    return Object.keys(next).length > 1 ? next : null;
+  }
+  if (comp.type === 'Docking' && comp.dockedWith !== undefined && comp.dockedWith !== null) {
+    const mapped = remapStrict(comp.dockedWith);
+    const next: Record<string, any> = { ...comp };
+    if (mapped !== null) {
+      next.dockedWith = mapped;
+    } else {
+      delete next.dockedWith;
+      if ('docked' in next) next.docked = false;
+    }
+    return Object.keys(next).length > 1 ? next : null;
+  }
   if (comp.type === 'Transform' && comp.parent !== undefined) {
     return { ...comp, parent: remapOne(comp.parent) };
   }
   if (comp.type === 'DeviceLinkSource' && isPlainObj(comp.linkedPorts)) {
     const linkedPorts: Record<string, any> = {};
     for (const [sinkKey, pairs] of Object.entries(comp.linkedPorts)) {
-      const remappedKey = String(remapOne(sinkKey));
+      const remappedKey = remapStrict(sinkKey);
+      if (remappedKey === null) continue;
       if (linkedPortsFormat && Array.isArray(pairs)) {
         const normalizedPairs = pairs
           .map((pair) => parsePortLinkPair(pair))
           .filter((p): p is [string, string] => p !== null);
-        linkedPorts[remappedKey] =
+        linkedPorts[String(remappedKey)] =
           linkedPortsFormat === 'object'
             ? normalizedPairs.map(([source, sink]) => ({ source, sink }))
             : normalizedPairs.map(([source, sink]) => [source, sink]);
       } else {
-        linkedPorts[remappedKey] = pairs;
+        linkedPorts[String(remappedKey)] = pairs;
       }
     }
-    return { ...comp, linkedPorts };
+    return Object.keys(linkedPorts).length > 0 ? { ...comp, linkedPorts } : null;
   }
   return comp;
 }
@@ -597,6 +634,7 @@ export function exportSS14MapYaml(
     rawRotRad?: number;
     color?: string;
     rawComponents?: Record<string, any>[];
+    missingComponents?: string[];
   }> = [];
 
   const editorUidRemapByGrid = new Map<number, Map<number, number>>();
@@ -634,6 +672,7 @@ export function exportSS14MapYaml(
         rawRotRad: e.rawRotRad,
         color: e.color,
         rawComponents: e.rawComponents,
+        missingComponents: e.missingComponents,
       });
     }
     if (g.childEntities) {
@@ -835,7 +874,7 @@ export function exportSS14MapYaml(
       for (const comp of g.extraComponents) {
         if (!comp || !comp.type || STANDARD_GRID_COMPS.has(comp.type)) continue;
         const remapped = remapComponentUids(comp, origUidRemap);
-        emitYamlLines([remapped], 4, out);
+        if (remapped) emitYamlLines([remapped], 4, out);
       }
     }
   }
@@ -874,7 +913,9 @@ export function exportSS14MapYaml(
         const ch = item.entry;
         out.push(`  - uid: ${ch.uid}`);
         out.push(`    components:`);
-        const remapped = ch.rawComponents.map((c) => remapComponentUids(c, origUidRemap));
+        const remapped = ch.rawComponents
+          .map((c) => remapComponentUids(c, origUidRemap))
+          .filter((c): c is Record<string, any> => c !== null);
         emitYamlLines(remapped, 4, out);
         continue;
       }
@@ -902,7 +943,13 @@ export function exportSS14MapYaml(
             comp.type === 'DeviceLinkSource' && gEdMap
               ? remapComponentUids(comp, gEdMap, options.linkedPortsFormat)
               : remapComponentUids(comp, origUidRemap);
-          emitYamlLines([remapped], 4, out);
+          if (remapped) emitYamlLines([remapped], 4, out);
+        }
+      }
+      if (e.missingComponents && e.missingComponents.length > 0) {
+        out.push(`    missingComponents:`);
+        for (const mc of e.missingComponents) {
+          out.push(`    - ${emitYamlScalar(mc)}`);
         }
       }
     }
@@ -1132,6 +1179,9 @@ export function importSS14MapYaml(
       const pipeColorComp = comps.find((c) => c?.type === 'AtmosPipeColor');
       const color = typeof pipeColorComp?.color === 'string' ? pipeColorComp.color : undefined;
       const rawComponents = comps.filter((c) => c?.type && c.type !== 'Transform' && c.type !== 'AtmosPipeColor');
+      const missingComponents = Array.isArray(ent.missingComponents)
+        ? ent.missingComponents.filter((m: any) => typeof m === 'string' && m.trim().length > 0)
+        : [];
 
       grid.entities.push({
         uid: nextEntUid++,
@@ -1143,6 +1193,7 @@ export function importSS14MapYaml(
         rawRotRad: Math.abs(rad) > 1e-6 ? rad : undefined,
         color,
         rawComponents: rawComponents.length > 0 ? rawComponents : undefined,
+        missingComponents: missingComponents.length > 0 ? missingComponents : undefined,
       });
       if (Number.isFinite(origUid)) origEntToGrid.set(origUid, grid);
       totalEntities++;

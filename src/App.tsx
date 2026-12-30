@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Blocks,
+  Bug,
   Eye,
   FileCode2,
   Grid3x3,
@@ -54,7 +55,9 @@ import { DecalSpawnWindow } from './components/DecalSpawnWindow.tsx';
 import { ToolsWindow, type CompApplyMask } from './components/ToolsWindow.tsx';
 import { MapIOModal } from './components/MapIOModal.tsx';
 import { DeviceLinkModal } from './components/DeviceLinkModal.tsx';
+import { ViewVariablesWindow, type VvTarget } from './components/ViewVariablesWindow.tsx';
 import { SetupModal } from './components/SetupModal.tsx';
+import type { VvComponentCatalogItem } from './engine/vv.ts';
 import { getMessages, localeToUiLang, type UiLang } from './i18n.ts';
 import type { ImportResult } from './engine/ss14MapIO.ts';
 import { applyWorldTileOp, gridBaseX, gridBaseY, splitSingleGridKeepingLargest } from './engine/gridOps.ts';
@@ -207,6 +210,10 @@ export default function App() {
   linkSourceUidRef.current = linkSourceUid;
   const [linkModalPair, setLinkModalPair] = useState<{ sourceUid: number; sinkUid: number } | null>(null);
   const [linkRev, setLinkRev] = useState(0);
+  const [vvWindows, setVvWindows] = useState<Array<{ id: string; target: VvTarget; x: number; y: number; z: number }>>([]);
+  const [vvCatalog, setVvCatalog] = useState<VvComponentCatalogItem[]>([]);
+  const vvCatalogRequestedRef = useRef(false);
+  const topZRef = useRef(60);
   const mapRestoredRef = useRef(false);
   const restoreStartedRef = useRef(false);
   const worldVersionRef = useRef(1);
@@ -810,6 +817,39 @@ export default function App() {
     },
     [flushActiveGridToList, rebuildEntitySpatialIndex, refreshGridsSummary, scheduleSaveMap, scheduleRender]
   );
+
+  const ensureVvCatalog = useCallback(() => {
+    if (vvCatalogRequestedRef.current) return;
+    vvCatalogRequestedRef.current = true;
+    fetch('/api/components')
+      .then((r) => (r.ok ? r.json() : null))
+      .then((data) => {
+        if (Array.isArray(data?.components)) setVvCatalog(data.components);
+      })
+      .catch(() => {
+        vvCatalogRequestedRef.current = false;
+      });
+  }, []);
+
+  const focusVvWindow = useCallback((id: string) => {
+    const z = ++topZRef.current;
+    setVvWindows((prev) => prev.map((w) => (w.id === id ? { ...w, z } : w)));
+  }, []);
+
+  const openVvWindow = useCallback((target: VvTarget) => {
+    const id = `${target.kind}-${target.uid}`;
+    const z = ++topZRef.current;
+    setVvWindows((prev) => {
+      const existing = prev.find((w) => w.id === id);
+      if (existing) {
+        return prev.map((w) => (w.id === id ? { ...w, z } : w));
+      }
+      const offset = (prev.length % 6) * 28;
+      const x = Math.max(40, Math.min(window.innerWidth - 460, 140 + offset));
+      const y = Math.max(54, Math.min(window.innerHeight - 360, 86 + offset));
+      return [...prev, { id, target, x, y, z }];
+    });
+  }, []);
 
   const handleImportMapComplete = useCallback(
     (result: ImportResult) => {
@@ -1943,6 +1983,18 @@ export default function App() {
       }
 
       if (e.button === 0) {
+        if (s.activeTool === 'vv') {
+          const list = entityByTileRef.current.get(tileKey(hover.tileX, hover.tileY)) ?? [];
+          const topEnt = [...list].sort(
+            (a, b) => (s.entityProtoMap.get(b.protoId)?.drawDepth ?? 0) - (s.entityProtoMap.get(a.protoId)?.drawDepth ?? 0)
+          )[0];
+          if (topEnt) {
+            openVvWindow({ kind: 'entity', uid: topEnt.uid });
+          } else if (activeGridUidRef.current) {
+            openVvWindow({ kind: 'grid', uid: activeGridUidRef.current });
+          }
+          return;
+        }
         if (s.activeTool === 'pick') {
           pickAt(hover.tileX, hover.tileY, hover.worldX, hover.worldY);
           return;
@@ -2523,6 +2575,12 @@ export default function App() {
         setLayers((prev) => ({ ...prev, lightingEnabled: !prev.lightingEnabled }));
       } else if (e.code === 'KeyE') {
         setActiveTool((prev) => (prev === 'pick' ? (selectedEntity ? 'entity' : selectedTile ? 'tile' : 'none') : 'pick'));
+      } else if (e.code === 'KeyV' && !e.ctrlKey && !e.metaKey) {
+        if (e.shiftKey && hoveredEntityUidRef.current !== null) {
+          openVvWindow({ kind: 'entity', uid: hoveredEntityUidRef.current });
+        } else {
+          setActiveTool((prev) => (prev === 'vv' ? 'none' : 'vv'));
+        }
       } else if (e.code === 'KeyJ') {
         setActiveTool((prev) => {
           const next = prev === 'device-link' ? 'none' : 'device-link';
@@ -2723,6 +2781,22 @@ export default function App() {
             }`}
           >
             <Link2 className="w-3.5 h-3.5" aria-hidden="true" />
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setActiveTool((prev) => (prev === 'vv' ? 'none' : 'vv'))}
+            aria-pressed={activeTool === 'vv'}
+            title={t.vvTitle}
+            aria-label={t.vvAria}
+            className={`h-7 px-2 flex items-center justify-center gap-1 rounded-[2px] border text-[11px] font-mono-ss14 font-semibold transition-colors active:scale-[0.97] ${
+              activeTool === 'vv'
+                ? 'bg-[#4f4318] border-[#ffd966] text-[#fff6cc]'
+                : 'bg-[#262938] hover:bg-[#363a50] border-[#3c4059] text-[#ffd966]'
+            }`}
+          >
+            <Bug className="w-3.5 h-3.5" aria-hidden="true" />
+            <span>VV</span>
           </button>
 
           <button
@@ -3099,6 +3173,7 @@ export default function App() {
           onToggleAutoMergeOnBridge={() => setAutoMergeOnBridge((v) => !v)}
           onUpdateGrid={handleUpdateGrid}
           onDeleteGrid={handleDeleteGrid}
+          onOpenGridVv={(uid) => openVvWindow({ kind: 'grid', uid })}
           zIndex={f9Z}
           onFocus={bringF9Front}
           onClose={() => setShowF9(false)}
@@ -3173,6 +3248,87 @@ export default function App() {
         );
       })()}
 
+      {/* Floating RobustToolbox-style View Variables Windows (supports multiple open simultaneously!) */}
+      {index && vvWindows.map((win) => {
+        const activeGrid = gridsListRef.current.find((g) => g.uid === activeGridUidRef.current) ?? null;
+        const gridTarget =
+          win.target.kind === 'grid'
+            ? gridsListRef.current.find((g) => g.uid === win.target.uid) ?? null
+            : activeGrid;
+        const entTarget =
+          win.target.kind === 'entity'
+            ? entitiesRef.current.find((e) => e.uid === win.target.uid) ?? null
+            : null;
+        const entProto = entTarget ? entityProtoMap.get(entTarget.protoId) ?? null : null;
+        return (
+          <ViewVariablesWindow
+            key={win.id}
+            uiLang={uiLang}
+            target={win.target}
+            grid={gridTarget}
+            entity={entTarget}
+            entityProto={entProto}
+            allEntities={entitiesRef.current}
+            entityProtoMap={entityProtoMap}
+            componentCatalog={vvCatalog}
+            onEnsureCatalog={ensureVvCatalog}
+            onUpdateEntity={(prev, next) => {
+              const idx = entitiesRef.current.findIndex((e) => e.uid === prev.uid);
+              if (idx < 0) return;
+              unindexEntityFromTile(entitiesRef.current[idx]);
+              entitiesRef.current[idx] = next;
+              indexEntityIntoTile(next);
+              recordOp({
+                kind: 'entity-replace',
+                uid: prev.uid,
+                prev: {
+                  ...prev,
+                  rawComponents: prev.rawComponents ? JSON.parse(JSON.stringify(prev.rawComponents)) : undefined,
+                  missingComponents: prev.missingComponents ? [...prev.missingComponents] : undefined,
+                },
+                next: {
+                  ...next,
+                  rawComponents: next.rawComponents ? JSON.parse(JSON.stringify(next.rawComponents)) : undefined,
+                  missingComponents: next.missingComponents ? [...next.missingComponents] : undefined,
+                },
+              });
+              syncCountsAndHistory();
+              scheduleRender();
+            }}
+            onDeleteEntity={(uid) => {
+              const idx = entitiesRef.current.findIndex((e) => e.uid === uid);
+              if (idx < 0) return;
+              const [removed] = entitiesRef.current.splice(idx, 1);
+              unindexEntityFromTile(removed);
+              recordOp({ kind: 'entity-remove', ent: removed });
+              syncCountsAndHistory();
+              scheduleRender();
+            }}
+            onUpdateGrid={(uid, patch) => {
+              const g = gridsListRef.current.find((x) => x.uid === uid);
+              if (!g) return;
+              Object.assign(g, patch);
+              refreshGridsSummary();
+              worldVersionRef.current += 1;
+              scheduleSaveMap();
+              scheduleRender();
+            }}
+            onOpenEntityVv={(uid) => openVvWindow({ kind: 'entity', uid })}
+            onOpenLinkTool={(srcUid) => {
+              setLinkSourceUid(srcUid);
+              linkSourceUidRef.current = srcUid;
+              setActiveTool('device-link');
+              scheduleRender();
+            }}
+            initialX={win.x}
+            initialY={win.y}
+            zIndex={win.z}
+            onFocus={() => focusVvWindow(win.id)}
+            onClose={() => setVvWindows((prev) => prev.filter((w) => w.id !== win.id))}
+          />
+        );
+      })}
+
       {/* Active Tool Status Chip (bottom-center/right, out of F5's way) */}
       <div className="fixed bottom-3 right-3 z-30 flex items-center gap-2 px-3 py-1.5 rounded-[3px] bg-[#1b1c22]/90 border border-[#383c54] backdrop-blur-md text-[11px] text-[#cfd4e8] max-w-[90vw]">
         {activeTool === 'entity' && selectedEntity ? (
@@ -3227,6 +3383,8 @@ export default function App() {
           <span className="text-[#8dd4ff] font-medium">{t.statusCompCopy}</span>
         ) : activeTool === 'comp-apply' ? (
           <span className="text-[#91e8a1] font-medium">{t.statusCompApply}</span>
+        ) : activeTool === 'vv' ? (
+          <span className="text-[#ffd966] font-medium">{t.statusVvPick}</span>
         ) : activeTool === 'device-link' ? (
           <span className="text-[#52e6ff] font-medium">
             {linkSourceUid !== null

@@ -585,6 +585,8 @@ export class SS14Repository {
   readonly cachePath: string;
   private index: SS14IndexPayload | null = null;
   private rsiMetaCache = new Map<string, RsiMeta | null>();
+  private entityCompsMap: Map<string, Record<string, any>[]> | null = null;
+  private componentCatalog: Array<{ type: string; fields: Record<string, any>; count: number }> | null = null;
 
   constructor(ss14Root: string, locale = 'ru-RU', cacheDir = process.cwd()) {
     this.ss14Root = ss14Root;
@@ -811,6 +813,8 @@ export class SS14Repository {
 
     const entCache = new Map<string, { data: Record<string, any>; comps: Map<string, Record<string, any>> }>();
     const entities: EntityProto[] = [];
+    const entityCompsMap = new Map<string, Record<string, any>[]>();
+    const compStats = new Map<string, { count: number; sample: Record<string, any> }>();
 
     for (const [id, raw] of rawEntities.entries()) {
       if (raw.abstract) continue;
@@ -818,6 +822,20 @@ export class SS14Repository {
       if (!resolved) continue;
 
       const { data, comps } = resolved;
+      const compsArr = Array.from(comps.values());
+      entityCompsMap.set(id, compsArr);
+      for (const c of compsArr) {
+        if (!c || typeof c.type !== 'string') continue;
+        const prev = compStats.get(c.type);
+        if (!prev) {
+          compStats.set(c.type, { count: 1, sample: c });
+        } else {
+          prev.count += 1;
+          if (Object.keys(c).length > Object.keys(prev.sample).length && Object.keys(prev.sample).length <= 1) {
+            prev.sample = c;
+          }
+        }
+      }
       const categories: string[] = Array.isArray(data.categories) ? data.categories : [];
       const hideInMenu =
         Boolean(data.hideSpawnMenu) ||
@@ -1090,6 +1108,10 @@ export class SS14Repository {
     };
 
     this.index = payload;
+    this.entityCompsMap = entityCompsMap;
+    this.componentCatalog = Array.from(compStats.entries())
+      .map(([type, info]) => ({ type, fields: info.sample, count: info.count }))
+      .sort((a, b) => a.type.localeCompare(b.type));
     this.rsiMetaCache.clear();
     try {
       fs.writeFileSync(this.cachePath, JSON.stringify(payload), 'utf-8');
@@ -1097,6 +1119,83 @@ export class SS14Repository {
       // ignore cache write error
     }
     return payload;
+  }
+
+  private ensureComponentIndex(): void {
+    if (this.entityCompsMap && this.componentCatalog) return;
+    const protoRoot = path.join(this.ss14Root, 'Resources', 'Prototypes');
+    const allProtoFiles = walkFiles(protoRoot, '.yml');
+    const rawEntities = new Map<string, RawProto>();
+
+    for (const file of allProtoFiles) {
+      const rel = path.relative(protoRoot, file).replace(/\\/g, '/');
+      const relNoEntities = rel.startsWith('Entities/') ? rel.slice('Entities/'.length) : rel;
+      const folder = path.posix.dirname(relNoEntities);
+      let txt: string;
+      try {
+        txt = fs.readFileSync(file, 'utf-8');
+      } catch {
+        continue;
+      }
+      if (!/type:\s*entity\b/.test(txt)) continue;
+      let docs: Record<string, any>[] = [];
+      try {
+        docs = safeLoadYaml(txt) as Record<string, any>[];
+      } catch {
+        continue;
+      }
+      if (!Array.isArray(docs)) continue;
+      for (const doc of docs) {
+        if (!doc || typeof doc !== 'object' || doc.type !== 'entity' || typeof doc.id !== 'string') continue;
+        rawEntities.set(doc.id, {
+          id: doc.id,
+          parents: toParentList(doc.parent),
+          abstract: Boolean(doc.abstract),
+          data: doc,
+          folder: folder === '.' ? 'Root' : folder,
+          fileBase: path.basename(file, '.yml').toLowerCase(),
+        });
+      }
+    }
+
+    const entCache = new Map<string, { data: Record<string, any>; comps: Map<string, Record<string, any>> }>();
+    const entityCompsMap = new Map<string, Record<string, any>[]>();
+    const compStats = new Map<string, { count: number; sample: Record<string, any> }>();
+
+    for (const [id, raw] of rawEntities.entries()) {
+      if (raw.abstract) continue;
+      const resolved = resolveEntityInheritance(id, rawEntities, entCache);
+      if (!resolved) continue;
+      const compsArr = Array.from(resolved.comps.values());
+      entityCompsMap.set(id, compsArr);
+      for (const c of compsArr) {
+        if (!c || typeof c.type !== 'string') continue;
+        const prev = compStats.get(c.type);
+        if (!prev) {
+          compStats.set(c.type, { count: 1, sample: c });
+        } else {
+          prev.count += 1;
+          if (Object.keys(c).length > Object.keys(prev.sample).length && Object.keys(prev.sample).length <= 1) {
+            prev.sample = c;
+          }
+        }
+      }
+    }
+
+    this.entityCompsMap = entityCompsMap;
+    this.componentCatalog = Array.from(compStats.entries())
+      .map(([type, info]) => ({ type, fields: info.sample, count: info.count }))
+      .sort((a, b) => a.type.localeCompare(b.type));
+  }
+
+  getEntityDefaultComponents(protoId: string): Record<string, any>[] | null {
+    this.ensureComponentIndex();
+    return this.entityCompsMap?.get(protoId) ?? null;
+  }
+
+  getComponentCatalog(): Array<{ type: string; fields: Record<string, any>; count: number }> {
+    this.ensureComponentIndex();
+    return this.componentCatalog ?? [];
   }
 
   private isInsideTexturesDir(candidate: string): boolean {

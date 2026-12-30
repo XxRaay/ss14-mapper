@@ -196,6 +196,43 @@ export function ss14VitePlugin(): Plugin {
       return;
     }
 
+    if (pathname === '/api/entity-components') {
+      if (!repo) {
+        sendJson(412, { needsSetup: true });
+        return;
+      }
+      const protoId = urlObj.searchParams.get('proto') || '';
+      if (!protoId) {
+        sendJson(400, { error: 'Missing proto parameter' });
+        return;
+      }
+      try {
+        const components = repo.getEntityDefaultComponents(protoId);
+        if (!components) {
+          sendJson(404, { error: 'Prototype not found', protoId });
+          return;
+        }
+        sendJson(200, { protoId, components }, 'public, max-age=300');
+      } catch (err: any) {
+        sendJson(500, { error: String(err?.message ?? err) });
+      }
+      return;
+    }
+
+    if (pathname === '/api/components') {
+      if (!repo) {
+        sendJson(412, { needsSetup: true });
+        return;
+      }
+      try {
+        const components = repo.getComponentCatalog();
+        sendJson(200, { components }, 'public, max-age=300');
+      } catch (err: any) {
+        sendJson(500, { error: String(err?.message ?? err) });
+      }
+      return;
+    }
+
     if (pathname === '/api/rsi-meta') {
       if (!repo) {
         sendJson(412, { needsSetup: true });

@@ -362,6 +362,102 @@ entities:
     assert.ok(exp.yaml.includes('stash: !type:ContainerSlot {}'));
   });
 
+  it('remaps DeviceNetwork.deviceLists, DeviceList.devices, Docking.dockedWith and strips dangling ContainerContainer UIDs', () => {
+    const yaml = `
+meta:
+  format: 7
+  category: Map
+maps:
+- 1
+grids:
+- 2
+tilemap:
+  0: Space
+  1: FloorSteel
+entities:
+- proto: ""
+  entities:
+  - uid: 1
+    components:
+    - type: Map
+  - uid: 2
+    components:
+    - type: MetaData
+      name: Grid
+    - type: Transform
+      parent: 1
+    - type: MapGrid
+      chunks: {}
+- proto: GunSafe
+  entities:
+  - uid: 100
+    components:
+    - type: Transform
+      pos: 0.5,0.5
+      parent: 2
+    - type: ContainerContainer
+      containers:
+        entity_storage: !type:Container
+          ents:
+          - 99999
+        paper_label: !type:ContainerSlot
+          ent: 88888
+- proto: FirelockGlass
+  entities:
+  - uid: 200
+    components:
+    - type: Transform
+      pos: 1.5,0.5
+      parent: 2
+    - type: DeviceNetwork
+      deviceLists:
+      - 300
+      - 77777
+- proto: AirAlarm
+  entities:
+  - uid: 300
+    components:
+    - type: Transform
+      pos: 2.5,0.5
+      parent: 2
+    - type: DeviceList
+      devices:
+      - 200
+      - 66666
+- proto: AirlockGlassShuttle
+  entities:
+  - uid: 400
+    components:
+    - type: Transform
+      pos: 3.5,0.5
+      parent: 2
+    - type: Docking
+      dockedWith: 401
+  - uid: 401
+    components:
+    - type: Transform
+      pos: 4.5,0.5
+      parent: 2
+    - type: Docking
+      dockedWith: 400
+`;
+    const imp = importSS14MapYaml(yaml, { entityProtos, tileProtos, fixGridAtmos: false });
+    const exp = exportSS14MapYaml(imp.grids, { category: 'Map', fixGridAtmos: false, entityProtos, tileProtos });
+    // Dangling UIDs must NEVER leak into exported YAML
+    assert.ok(!exp.yaml.includes('99999'));
+    assert.ok(!exp.yaml.includes('88888'));
+    assert.ok(!exp.yaml.includes('77777'));
+    assert.ok(!exp.yaml.includes('66666'));
+    // Valid cross-entity references must be cleanly remapped (import order:
+    // 1=Map, 2=Grid, 3=GunSafe, 4=Firelock, 5=AirAlarm, 6=Airlock400, 7=Airlock401)
+    assert.ok(exp.yaml.includes('deviceLists:\n      - 5'), exp.yaml);
+    assert.ok(exp.yaml.includes('devices:\n      - 4'), exp.yaml);
+    assert.ok(exp.yaml.includes('dockedWith: 7'), exp.yaml);
+    assert.ok(exp.yaml.includes('dockedWith: 6'), exp.yaml);
+    assert.ok(exp.yaml.includes('ents: []'), exp.yaml);
+    assert.ok(exp.yaml.includes('ent: null'), exp.yaml);
+  });
+
   it('exports and imports Map-level Parallax component matching SS14 ParallaxComponent', () => {
     const grid: SerializedGridData = {
       uid: 2,
@@ -445,7 +541,7 @@ entities:
     'Resources/Maps/box.yml',
   ]) {
     const fullPath = ss14Root ? `${ss14Root}/${rel}` : '';
-    it(`round-trips real SS14 map: ${rel}`, { skip: !fullPath || !fs.existsSync(fullPath) }, () => {
+    it(`round-trips real SS14 map: ${rel}`, { skip: !fullPath || !fs.existsSync(fullPath) }, async () => {
       const raw = fs.readFileSync(fullPath, 'utf8');
       const imp = importSS14MapYaml(raw, { entityProtos, tileProtos, fixGridAtmos: true });
       assert.equal(imp.warnings.length, 0);
@@ -489,6 +585,43 @@ entities:
       }
       if (rel === 'Resources/Maps/box.yml') {
         assert.ok(exp.yaml.includes('stash: !type:ContainerSlot {}'));
+        // Verify zero dangling or mismatched ContainerContainer / DeviceNetwork / DeviceList / Docking UIDs
+        const reAllUids = new Map<number, Record<string, any>[]>();
+        const { load: yLoad, JSON_SCHEMA: jSchema } = await import('js-yaml');
+        const cleaned = exp.yaml.replace(/(^|\s)!type:[\w.+-]+(?=\s|$|\{|\}|\[|\])/gm, '$1');
+        const parsed = yLoad(cleaned, { schema: jSchema }) as any;
+        for (const grp of parsed.entities) {
+          for (const ent of grp.entities) {
+            reAllUids.set(Number(ent.uid), ent.components || []);
+          }
+        }
+        let containerMismatches = 0;
+        let badRefs = 0;
+        for (const [uid, comps] of reAllUids) {
+          for (const c of comps) {
+            if (c?.type === 'ContainerContainer' && c.containers) {
+              for (const cont of Object.values(c.containers) as any[]) {
+                const ids = [...(Array.isArray(cont?.ents) ? cont.ents : []), ...(cont?.ent ? [cont.ent] : [])];
+                for (const cid of ids) {
+                  const childComps = reAllUids.get(Number(cid));
+                  const childParent = Number(childComps?.find((x) => x?.type === 'Transform')?.parent);
+                  if (!childComps || childParent !== uid) containerMismatches++;
+                }
+              }
+            }
+            if (c?.type === 'DeviceNetwork' && Array.isArray(c.deviceLists)) {
+              for (const d of c.deviceLists) if (!reAllUids.has(Number(d))) badRefs++;
+            }
+            if (c?.type === 'DeviceList' && Array.isArray(c.devices)) {
+              for (const d of c.devices) if (!reAllUids.has(Number(d))) badRefs++;
+            }
+            if (c?.type === 'Docking' && c.dockedWith !== undefined && c.dockedWith !== null) {
+              if (!reAllUids.has(Number(c.dockedWith))) badRefs++;
+            }
+          }
+        }
+        assert.equal(containerMismatches, 0, `Found ${containerMismatches} ContainerContainer parent mismatches in box.yml`);
+        assert.equal(badRefs, 0, `Found ${badRefs} dangling DeviceNetwork/DeviceList/Docking refs in box.yml`);
       }
     });
   }

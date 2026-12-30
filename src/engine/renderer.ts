@@ -774,6 +774,22 @@ export function renderMapperCanvas(
           ctx.lineWidth = 2;
           ctx.fillRect(-tilePx / 2, -tilePx / 2, tilePx, tilePx);
           ctx.strokeRect(-tilePx / 2 + 1, -tilePx / 2 + 1, tilePx - 2, tilePx - 2);
+        } else if (opts.activeTool === 'vv') {
+          ctx.fillStyle = 'rgba(230, 184, 18, 0.22)';
+          ctx.strokeStyle = 'rgba(255, 214, 70, 0.95)';
+          ctx.lineWidth = 2;
+          ctx.fillRect(-tilePx / 2, -tilePx / 2, tilePx, tilePx);
+          ctx.strokeRect(-tilePx / 2 + 1, -tilePx / 2 + 1, tilePx - 2, tilePx - 2);
+          ctx.font = '600 10px "JetBrains Mono", monospace';
+          const lbl = `VV: ${proto.name} (#${ent.uid})`;
+          const tw = ctx.measureText(lbl).width;
+          ctx.fillStyle = 'rgba(14, 15, 22, 0.9)';
+          ctx.fillRect(tilePx / 2 + 4, -tilePx / 2, tw + 8, 15);
+          ctx.strokeStyle = 'rgba(255, 214, 70, 0.85)';
+          ctx.lineWidth = 1;
+          ctx.strokeRect(tilePx / 2 + 3.5, -tilePx / 2 - 0.5, tw + 9, 16);
+          ctx.fillStyle = '#fff5ee';
+          ctx.fillText(lbl, tilePx / 2 + 8, -tilePx / 2 + 11);
         }
       }
     ctx.restore();

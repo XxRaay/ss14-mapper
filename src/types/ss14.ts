@@ -215,6 +215,7 @@ export interface PlacedEntity {
   origUid?: number;
   rawRotRad?: number;
   rawComponents?: Record<string, any>[];
+  missingComponents?: string[];
 }
 
 export interface PlacedDecal {
@@ -329,4 +330,5 @@ export type ActiveTool =
   | 'paste'
   | 'comp-copy'
   | 'comp-apply'
-  | 'device-link';
+  | 'device-link'
+  | 'vv';

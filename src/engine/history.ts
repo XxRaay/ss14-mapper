@@ -6,6 +6,7 @@ export type HistoryEntry =
   | { kind: 'tile'; key: string; prev: PlacedTile | undefined; next: PlacedTile | undefined }
   | { kind: 'entity-add'; ent: PlacedEntity }
   | { kind: 'entity-remove'; ent: PlacedEntity }
+  | { kind: 'entity-replace'; uid: number; prev: PlacedEntity; next: PlacedEntity }
   | {
       kind: 'entity-update';
       uid: number;
@@ -38,6 +39,10 @@ export function cloneGridsForSnapshot(grids: SerializedGridData[]): SerializedGr
     ...g,
     tiles: new Map(g.tiles),
     decals: g.decals.map((d) => ({ ...d })),
-    entities: g.entities.map((e) => ({ ...e })),
+    entities: g.entities.map((e) => ({
+      ...e,
+      rawComponents: e.rawComponents ? JSON.parse(JSON.stringify(e.rawComponents)) : undefined,
+      missingComponents: e.missingComponents ? [...e.missingComponents] : undefined,
+    })),
   }));
 }
