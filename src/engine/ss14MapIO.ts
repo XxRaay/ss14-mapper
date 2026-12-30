@@ -301,12 +301,24 @@ function isPlainObj(v: unknown): v is Record<string, any> {
   return typeof v === 'object' && v !== null && !Array.isArray(v);
 }
 
+function hasYamlControlChars(s: string): boolean {
+  return /[\r\n\t\x00-\x1f\x7f\u2028\u2029]/.test(s);
+}
+
+function escapeDoubleYaml(s: string): string {
+  return JSON.stringify(s)
+    .replace(/\x7f/g, '\\x7f')
+    .replace(/\u2028/g, '\\u2028')
+    .replace(/\u2029/g, '\\u2029');
+}
+
 function emitYamlScalar(val: unknown): string {
   if (val === null || val === undefined) return 'null';
   if (typeof val === 'boolean') return val ? 'True' : 'False';
   if (typeof val === 'number') return Number.isFinite(val) ? String(val) : '0';
   const s = String(val);
   if (s === '') return '""';
+  if (hasYamlControlChars(s)) return escapeDoubleYaml(s);
   if (/^(True|False|true|false|null|~)$/.test(s)) return s;
   if (/^[A-Za-z0-9_./,-]+$/.test(s) && !/^[-0-9]/.test(s)) return s;
   if (/^-?\d+(\.\d+)?(e[+-]?\d+)?$/i.test(s)) return s;
@@ -374,7 +386,11 @@ function emitYamlLines(val: unknown, indent: number, out: string[]): void {
 
 function emitYamlKeyVal(key: string, val: unknown, indent: number, out: string[]): void {
   const pad = ' '.repeat(indent);
-  const safeKey = /^[A-Za-z0-9_.-]+$/.test(key) ? key : `'${key.replace(/'/g, "''")}'`;
+  const safeKey = /^[A-Za-z0-9_.-]+$/.test(key)
+    ? key
+    : hasYamlControlChars(key)
+      ? escapeDoubleYaml(key)
+      : `'${key.replace(/'/g, "''")}'`;
   if (isPlainObj(val)) {
     const tag = typeof val.__ss14Type === 'string' ? ` ${val.__ss14Type}` : '';
     const entries = Object.entries(val).filter(([k]) => k !== '__ss14Type');
@@ -584,6 +600,7 @@ function formatFloat(n: number): string {
 }
 
 function yamlStr(s: string): string {
+  if (hasYamlControlChars(s)) return escapeDoubleYaml(s);
   if (/^[A-Za-z0-9_./-]+$/.test(s) && s !== 'true' && s !== 'false' && s !== 'null' && s !== 'True' && s !== 'False') {
     return s;
   }

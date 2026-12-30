@@ -746,6 +746,61 @@ entities:
     assert.ok(res.warnings.length > 0);
   });
 
+  it('round-trips multiline strings, control chars, tabs, quotes, and Unicode verbatim', () => {
+    const paperText = [
+      'Строка 1: привет "мир" и \'SS14\'',
+      '',
+      '  leading spaces\tand a tab',
+      'backslash: C:\\Maps\\box.yml',
+      'crlf line\r\nnext line\u2028sep\x7fdel',
+      'trailing newline\n',
+    ].join('\n');
+    const multilineGridName = 'Alpha\n"Beta"\tGrid';
+
+    const grid: SerializedGridData = {
+      uid: 2,
+      name: multilineGridName,
+      offsetX: 0,
+      offsetY: 0,
+      isShuttle: false,
+      hasAtmos: false,
+      visible: true,
+      tiles: new Map<string, PlacedTile>([['0,0', { id: 'FloorSteel', variant: 0 }]]),
+      decals: [],
+      entities: [
+        {
+          uid: 1,
+          origUid: 10,
+          protoId: 'Paper',
+          x: 0,
+          y: 0,
+          rotation: 0,
+          rawComponents: [
+            { type: 'MetaData', name: 'Записка\n№1' },
+            { type: 'Paper', content: paperText },
+          ],
+        },
+      ],
+    };
+
+    const exp = exportSS14MapYaml([grid], {
+      category: 'Map',
+      fixGridAtmos: false,
+      entityProtos,
+      tileProtos,
+    });
+
+    const re = importSS14MapYaml(exp.yaml, { entityProtos, tileProtos, fixGridAtmos: false });
+    assert.equal(re.warnings.length, 0);
+    assert.equal(re.grids.length, 1);
+    assert.equal(re.grids[0].name, multilineGridName);
+    const paper = re.grids[0].entities.find((e) => e.protoId === 'Paper')!;
+    const metaComp = paper.rawComponents?.find((c) => c.type === 'MetaData');
+    const paperComp = paper.rawComponents?.find((c) => c.type === 'Paper');
+    assert.equal(metaComp?.name, 'Записка\n№1');
+    assert.equal(paperComp?.content, paperText);
+  });
+
   const ss14Root = process.env.SS14_ROOT || '';
   const plasmaPath = ss14Root ? `${ss14Root}/Resources/Maps/plasma.yml` : '';
   it('reads real SS14 map parallax from plasma.yml', { skip: !plasmaPath || !fs.existsSync(plasmaPath) }, () => {
@@ -758,6 +813,8 @@ entities:
     'Resources/Maps/Test/Atmospherics/tile_atmosphere_test_room.yml',
     'Resources/Maps/Shuttles/arrivals.yml',
     'Resources/Maps/box.yml',
+    'Resources/Maps/saltern.yml',
+    'Resources/Maps/plasma.yml',
   ]) {
     const fullPath = ss14Root ? `${ss14Root}/${rel}` : '';
     it(`round-trips real SS14 map: ${rel}`, { skip: !fullPath || !fs.existsSync(fullPath) }, async () => {
