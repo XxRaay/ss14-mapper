@@ -458,6 +458,165 @@ entities:
     assert.ok(exp.yaml.includes('ent: null'), exp.yaml);
   });
 
+  it('imports, converts, and round-trips upstream ChunkEntity + DecalChunk decals without data loss', () => {
+    const yaml = `
+meta:
+  format: 7
+  category: Map
+maps:
+- 1
+grids:
+- 1653
+tilemap:
+  0: Space
+  1: FloorSteel
+entities:
+- proto: ""
+  entities:
+  - uid: 1
+    components:
+    - type: Map
+  - uid: 1653
+    components:
+    - type: MetaData
+      name: UpstreamGrid
+    - type: Transform
+      parent: 1
+    - type: MapGrid
+      chunks: {}
+  - uid: 9001
+    components:
+    - type: Transform
+      parent: 1653
+    - type: ChunkEntity
+      root: 1653
+      chunk: 0,1
+    - type: DecalChunk
+      maxDecalId: 2
+      decals:
+        version: 1
+        nodes:
+        - node:
+            color: '#FFFFFFFF'
+            id: Arrows
+            cleanable: True
+            zIndex: 2
+            angle: -1.5707963267948966 rad
+          decals:
+            0: 1.5,33.5
+            1: 2.5,34.5
+  - uid: 9002
+    components:
+    - type: Transform
+      parent: 1653
+    - type: ChunkEntity
+      root: 1653
+      chunk: -1,0
+    - type: DecalChunk
+      maxDecalId: 3
+      decals:
+        version: 1
+        nodes:
+        - node:
+            color: '#AABBCCFF'
+            id: DirtLight
+          decals:
+            2: -5.5,0.5
+`;
+    const imp = importSS14MapYaml(yaml, { entityProtos, tileProtos, fixGridAtmos: false });
+    assert.equal(imp.warnings.length, 0);
+    assert.equal(imp.decalFormat, 'DecalChunk');
+    assert.equal(imp.stats.decals, 3);
+    assert.equal(imp.grids[0].decals.length, 3);
+    assert.equal(imp.grids[0].entities.length, 0);
+    assert.equal(imp.grids[0].childEntities?.length ?? 0, 0);
+
+    const arrow = imp.grids[0].decals.find((d) => d.id === 'Arrows')!;
+    assert.equal(arrow.cleanable, true);
+    assert.equal(arrow.zIndex, 2);
+    assert.ok(Math.abs(arrow.angle - 90) < 0.01);
+
+    // Export in upstream DecalChunk format -> emits ChunkEntity + DecalChunk, NO DecalGrid
+    const expChunk = exportSS14MapYaml(imp.grids, {
+      category: 'Map',
+      decalFormat: 'DecalChunk',
+      fixGridAtmos: false,
+      entityProtos,
+      tileProtos,
+    });
+    assert.ok(expChunk.yaml.includes('type: ChunkEntity'));
+    assert.ok(expChunk.yaml.includes('type: DecalChunk'));
+    assert.ok(!expChunk.yaml.includes('type: DecalGrid'));
+    assert.ok(expChunk.yaml.includes('chunk: -1,0'));
+    assert.ok(expChunk.yaml.includes('chunk: 0,1'));
+    assert.ok(expChunk.yaml.includes('entityCount: 4')); // 1 Map + 1 Grid + 2 DecalChunk
+
+    const reChunk = importSS14MapYaml(expChunk.yaml, { entityProtos, tileProtos, fixGridAtmos: false });
+    assert.equal(reChunk.warnings.length, 0);
+    assert.equal(reChunk.decalFormat, 'DecalChunk');
+    assert.equal(reChunk.stats.decals, 3);
+
+    // Export in legacy DecalGrid format -> converts cleanly with 0 lost decals
+    const expGrid = exportSS14MapYaml(imp.grids, {
+      category: 'Map',
+      decalFormat: 'DecalGrid',
+      fixGridAtmos: false,
+      entityProtos,
+      tileProtos,
+    });
+    assert.ok(expGrid.yaml.includes('type: DecalGrid'));
+    assert.ok(!expGrid.yaml.includes('type: DecalChunk'));
+    const reGrid = importSS14MapYaml(expGrid.yaml, { entityProtos, tileProtos, fixGridAtmos: false });
+    assert.equal(reGrid.warnings.length, 0);
+    assert.equal(reGrid.decalFormat, 'DecalGrid');
+    assert.equal(reGrid.stats.decals, 3);
+  });
+
+  it('warns clearly on malformed DecalChunk nodes or missing root grid', () => {
+    const yaml = `
+meta:
+  format: 7
+  category: Map
+maps:
+- 1
+grids:
+- 2
+tilemap:
+  0: Space
+entities:
+- proto: ""
+  entities:
+  - uid: 1
+    components:
+    - type: Map
+  - uid: 2
+    components:
+    - type: Transform
+      parent: 1
+    - type: MapGrid
+      chunks: {}
+  - uid: 99
+    components:
+    - type: ChunkEntity
+      root: 999
+      chunk: 0,0
+    - type: DecalChunk
+      decals:
+        version: 1
+        nodes: []
+  - uid: 100
+    components:
+    - type: ChunkEntity
+      root: 2
+      chunk: 0,0
+    - type: DecalChunk
+      decals:
+        version: 9
+`;
+    const imp = importSS14MapYaml(yaml, { entityProtos, tileProtos, fixGridAtmos: false });
+    assert.equal(imp.warnings.length, 2);
+  });
+
   it('exports and imports Map-level Parallax component matching SS14 ParallaxComponent', () => {
     const grid: SerializedGridData = {
       uid: 2,
@@ -543,16 +702,44 @@ entities:
     const fullPath = ss14Root ? `${ss14Root}/${rel}` : '';
     it(`round-trips real SS14 map: ${rel}`, { skip: !fullPath || !fs.existsSync(fullPath) }, async () => {
       const raw = fs.readFileSync(fullPath, 'utf8');
+      const { load: yLoad, JSON_SCHEMA: jSchema } = await import('js-yaml');
+      const rawParsed = yLoad(raw.replace(/(^|\s)!type:[\w.+-]+(?=\s|$|\{|\}|\[|\])/gm, '$1'), {
+        schema: jSchema,
+      }) as any;
+      // Count raw decals directly from source YAML (supports both DecalGrid and DecalChunk!)
+      let sourceRawDecals = 0;
+      for (const grp of rawParsed?.entities ?? []) {
+        for (const ent of grp?.entities ?? []) {
+          for (const c of ent?.components ?? []) {
+            const nodes =
+              c?.type === 'DecalGrid'
+                ? c?.chunkCollection?.nodes
+                : c?.type === 'DecalChunk'
+                  ? c?.decals?.nodes
+                  : null;
+            if (Array.isArray(nodes)) {
+              for (const n of nodes) {
+                if (n?.decals && typeof n.decals === 'object') {
+                  sourceRawDecals += Object.keys(n.decals).length;
+                }
+              }
+            }
+          }
+        }
+      }
+
       const imp = importSS14MapYaml(raw, { entityProtos, tileProtos, fixGridAtmos: true });
       assert.equal(imp.warnings.length, 0);
       assert.ok(imp.grids.length >= 1);
       assert.ok(imp.stats.tiles > 0);
+      assert.equal(imp.stats.decals, sourceRawDecals, `Decal count mismatch vs raw source YAML in ${rel}`);
 
       const category = imp.category === 'Grid' ? 'Grid' : 'Map';
       const exp = exportSS14MapYaml(imp.grids, {
         category,
         activeGridUid: imp.grids[0].uid,
         fixGridAtmos: true,
+        decalFormat: imp.decalFormat,
         entityProtos,
         tileProtos,
       });

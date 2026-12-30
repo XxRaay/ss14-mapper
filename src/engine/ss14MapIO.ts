@@ -1,5 +1,6 @@
 import { load as yamlLoad, JSON_SCHEMA } from 'js-yaml';
 import type {
+  DecalStorageFormat,
   EntityProto,
   LinkedPortsFormat,
   PlacedDecal,
@@ -13,6 +14,7 @@ import { parsePortLinkPair } from './deviceLink.ts';
 
 export const SS14_CHUNK_SIZE = 16;
 export const SS14_ATMOS_CHUNK_SIZE = 4;
+export const SS14_DECAL_CHUNK_SIZE = 32;
 
 // Exact SS14 Atmospherics.cs constants
 const CELL_VOLUME = 2500;
@@ -167,6 +169,7 @@ export interface ExportOptions {
   includeMapEntity?: boolean;
   parallaxId?: string;
   linkedPortsFormat?: LinkedPortsFormat;
+  decalFormat?: DecalStorageFormat;
   entityProtos: Map<string, EntityProto>;
   tileProtos: Map<string, TileProto>;
 }
@@ -176,6 +179,7 @@ export interface ImportResult {
   category: string;
   parallaxId?: string;
   linkedPortsFormat?: LinkedPortsFormat;
+  decalFormat?: DecalStorageFormat;
   grids: SerializedGridData[];
   atmosFixed: boolean;
   stats: {
@@ -493,6 +497,73 @@ function remapComponentUids(
   return comp;
 }
 
+function emitDecalNodes(decals: PlacedDecal[], baseIndent: number, out: string[], startId = 0): number {
+  const pad = ' '.repeat(baseIndent);
+  const groups = new Map<
+    string,
+    { id: string; color: string; angleRad: number; zIndex: number; cleanable: boolean; items: Array<{ uid: number; x: number; y: number }> }
+  >();
+  let decUid = startId;
+  for (const d of decals) {
+    const col = d.color.length === 7 ? `${d.color.toUpperCase()}FF` : d.color.toUpperCase();
+    // SS14 decal angle is CCW radians; our editor stores CW degrees
+    const normDeg = ((d.angle % 360) + 360) % 360;
+    const angleRad = normDeg === 0 ? 0 : -(normDeg * Math.PI) / 180;
+    const gKey = `${d.id}|${col}|${angleRad.toFixed(6)}|${d.zIndex}|${d.cleanable ? 1 : 0}`;
+    let grp = groups.get(gKey);
+    if (!grp) {
+      grp = { id: d.id, color: col, angleRad, zIndex: d.zIndex, cleanable: d.cleanable, items: [] };
+      groups.set(gKey, grp);
+    }
+    grp.items.push({ uid: decUid++, x: d.x, y: d.y });
+  }
+  for (const grp of groups.values()) {
+    out.push(`${pad}- node:`);
+    if (grp.angleRad !== 0) out.push(`${pad}    angle: ${grp.angleRad} rad`);
+    if (grp.cleanable) out.push(`${pad}    cleanable: True`);
+    if (grp.zIndex !== 0) out.push(`${pad}    zIndex: ${grp.zIndex}`);
+    out.push(`${pad}    color: '${grp.color}'`);
+    out.push(`${pad}    id: ${grp.id}`);
+    out.push(`${pad}  decals:`);
+    for (const it of grp.items) {
+      out.push(`${pad}    ${it.uid}: ${formatFloat(it.x)},${formatFloat(it.y)}`);
+    }
+  }
+  return decUid;
+}
+
+function parseDecalNodesInto(nodes: unknown, out: PlacedDecal[], nextDecUidRef: { value: number }): number {
+  if (!Array.isArray(nodes)) return 0;
+  let added = 0;
+  for (const n of nodes) {
+    const def = (n as any)?.node;
+    const map = (n as any)?.decals;
+    if (!def || !map || typeof map !== 'object') continue;
+    const decId = typeof def.id === 'string' ? def.id : '';
+    if (!decId) continue;
+    const color = typeof def.color === 'string' ? def.color : '#FFFFFFFF';
+    const rad = parseAngleRad(def.angle);
+    const angleDeg = (((-rad * 180) / Math.PI) % 360 + 360) % 360;
+    const zIndex = Number(def.zIndex) || 0;
+    const cleanable = Boolean(def.cleanable);
+    for (const posVal of Object.values(map)) {
+      const [dx, dy] = parseVec2String(posVal);
+      out.push({
+        uid: nextDecUidRef.value++,
+        id: decId,
+        x: dx,
+        y: dy,
+        color,
+        angle: Math.round(angleDeg * 1000) / 1000,
+        zIndex,
+        cleanable,
+      });
+      added++;
+    }
+  }
+  return added;
+}
+
 function formatFloat(n: number): string {
   if (Math.abs(n) < 1e-6) return '0';
   return Number(n.toFixed(6)).toString();
@@ -688,7 +759,53 @@ export function exportSS14MapYaml(
     }
   }
 
-  const totalEntityCount = (mapUid ? 1 : 0) + grids.length + allEntityEntries.length + allChildEntries.length;
+  const decalFormat: DecalStorageFormat = options.decalFormat ?? 'DecalGrid';
+
+  // Prepare upstream ChunkEntity + DecalChunk entities (32x32 chunks per grid)
+  const decalChunkEntries: Array<{
+    uid: number;
+    gridUid: number;
+    cx: number;
+    cy: number;
+    maxDecalId: number;
+    decals: PlacedDecal[];
+  }> = [];
+  if (decalFormat === 'DecalChunk') {
+    for (const g of grids) {
+      if (g.decals.length === 0) continue;
+      const gUid = gridUidMap.get(g.uid)!;
+      const byChunk = new Map<string, { cx: number; cy: number; decals: PlacedDecal[] }>();
+      for (const d of g.decals) {
+        const cx = floorDiv(Math.floor(d.x), SS14_DECAL_CHUNK_SIZE);
+        const cy = floorDiv(Math.floor(d.y), SS14_DECAL_CHUNK_SIZE);
+        const ck = `${cx},${cy}`;
+        let bucket = byChunk.get(ck);
+        if (!bucket) {
+          bucket = { cx, cy, decals: [] };
+          byChunk.set(ck, bucket);
+        }
+        bucket.decals.push(d);
+      }
+      let nextChunkDecalId = 0;
+      const sortedKeys = Array.from(byChunk.keys()).sort((a, b) => a.localeCompare(b));
+      for (const ck of sortedKeys) {
+        const bucket = byChunk.get(ck)!;
+        const maxDecalId = nextChunkDecalId + bucket.decals.length;
+        decalChunkEntries.push({
+          uid: nextUid++,
+          gridUid: gUid,
+          cx: bucket.cx,
+          cy: bucket.cy,
+          maxDecalId,
+          decals: bucket.decals,
+        });
+        nextChunkDecalId = maxDecalId;
+      }
+    }
+  }
+
+  const totalEntityCount =
+    (mapUid ? 1 : 0) + grids.length + decalChunkEntries.length + allEntityEntries.length + allChildEntries.length;
   const now = new Date();
   const pad2 = (n: number) => String(n).padStart(2, '0');
   const timeStr = `${pad2(now.getMonth() + 1)}/${pad2(now.getDate())}/${now.getFullYear()} ${pad2(now.getHours())}:${pad2(now.getMinutes())}:${pad2(now.getSeconds())}`;
@@ -813,43 +930,16 @@ export function exportSS14MapYaml(
     out.push(`      gravityShakeSound: !type:SoundPathSpecifier`);
     out.push(`        path: /Audio/Effects/alert.ogg`);
 
-    // DecalGrid v2
-    out.push(`    - type: DecalGrid`);
-    out.push(`      chunkCollection:`);
-    out.push(`        version: 2`);
-    if (g.decals.length === 0) {
-      out.push(`        nodes: []`);
-    } else {
-      out.push(`        nodes:`);
-      const groups = new Map<
-        string,
-        { id: string; color: string; angleRad: number; zIndex: number; cleanable: boolean; items: Array<{ uid: number; x: number; y: number }> }
-      >();
-      let decUid = 0;
-      for (const d of g.decals) {
-        const col = d.color.length === 7 ? `${d.color.toUpperCase()}FF` : d.color.toUpperCase();
-        // SS14 decal angle is CCW radians; our editor stores CW degrees
-        const normDeg = ((d.angle % 360) + 360) % 360;
-        const angleRad = normDeg === 0 ? 0 : -(normDeg * Math.PI) / 180;
-        const gKey = `${d.id}|${col}|${angleRad.toFixed(6)}|${d.zIndex}|${d.cleanable ? 1 : 0}`;
-        let grp = groups.get(gKey);
-        if (!grp) {
-          grp = { id: d.id, color: col, angleRad, zIndex: d.zIndex, cleanable: d.cleanable, items: [] };
-          groups.set(gKey, grp);
-        }
-        grp.items.push({ uid: decUid++, x: d.x, y: d.y });
-      }
-      for (const grp of groups.values()) {
-        out.push(`        - node:`);
-        if (grp.angleRad !== 0) out.push(`            angle: ${grp.angleRad} rad`);
-        if (grp.cleanable) out.push(`            cleanable: True`);
-        if (grp.zIndex !== 0) out.push(`            zIndex: ${grp.zIndex}`);
-        out.push(`            color: '${grp.color}'`);
-        out.push(`            id: ${grp.id}`);
-        out.push(`          decals:`);
-        for (const it of grp.items) {
-          out.push(`            ${it.uid}: ${formatFloat(it.x)},${formatFloat(it.y)}`);
-        }
+    // DecalGrid v2 (legacy format; upstream DecalChunk entities are emitted below under proto "")
+    if (decalFormat === 'DecalGrid') {
+      out.push(`    - type: DecalGrid`);
+      out.push(`      chunkCollection:`);
+      out.push(`        version: 2`);
+      if (g.decals.length === 0) {
+        out.push(`        nodes: []`);
+      } else {
+        out.push(`        nodes:`);
+        emitDecalNodes(g.decals, 8, out, 0);
       }
     }
 
@@ -876,6 +966,26 @@ export function exportSS14MapYaml(
         const remapped = remapComponentUids(comp, origUidRemap);
         if (remapped) emitYamlLines([remapped], 4, out);
       }
+    }
+  }
+
+  // Emit upstream ChunkEntity + DecalChunk entities under proto ""
+  if (decalChunkEntries.length > 0) {
+    let runningDecId = 0;
+    for (const ce of decalChunkEntries) {
+      out.push(`  - uid: ${ce.uid}`);
+      out.push(`    components:`);
+      out.push(`    - type: Transform`);
+      out.push(`      parent: ${ce.gridUid}`);
+      out.push(`    - type: ChunkEntity`);
+      out.push(`      root: ${ce.gridUid}`);
+      out.push(`      chunk: ${ce.cx},${ce.cy}`);
+      out.push(`    - type: DecalChunk`);
+      out.push(`      maxDecalId: ${ce.maxDecalId}`);
+      out.push(`      decals:`);
+      out.push(`        version: 1`);
+      out.push(`        nodes:`);
+      runningDecId = emitDecalNodes(ce.decals, 8, out, runningDecId);
     }
   }
 
@@ -1001,6 +1111,7 @@ export function importSS14MapYaml(
   const gridsByUid = new Map<number, SerializedGridData>();
   let hadAtmos = false;
   let atmosTiles = 0;
+  let detectedDecalFormat: DecalStorageFormat | undefined;
 
   const entGroups = Array.isArray(doc.entities) ? doc.entities : [];
 
@@ -1073,34 +1184,10 @@ export function importSS14MapYaml(
       }
 
       const decals: PlacedDecal[] = [];
-      let nextDecUid = 1;
-      const nodes = decalGridComp?.chunkCollection?.nodes;
-      if (Array.isArray(nodes)) {
-        for (const n of nodes) {
-          const def = n?.node;
-          const map = n?.decals;
-          if (!def || !map || typeof map !== 'object') continue;
-          const decId = typeof def.id === 'string' ? def.id : '';
-          if (!decId) continue;
-          const color = typeof def.color === 'string' ? def.color : '#FFFFFFFF';
-          const rad = parseAngleRad(def.angle);
-          const angleDeg = (((-rad * 180) / Math.PI) % 360 + 360) % 360;
-          const zIndex = Number(def.zIndex) || 0;
-          const cleanable = Boolean(def.cleanable);
-          for (const posVal of Object.values(map)) {
-            const [dx, dy] = parseVec2String(posVal);
-            decals.push({
-              uid: nextDecUid++,
-              id: decId,
-              x: dx,
-              y: dy,
-              color,
-              angle: Math.round(angleDeg * 1000) / 1000,
-              zIndex,
-              cleanable,
-            });
-          }
-        }
+      const nextDecUidRef = { value: 1 };
+      if (decalGridComp) {
+        detectedDecalFormat = detectedDecalFormat ?? 'DecalGrid';
+        parseDecalNodesInto(decalGridComp?.chunkCollection?.nodes, decals, nextDecUidRef);
       }
 
       if (atmosComp) {
@@ -1139,6 +1226,43 @@ export function importSS14MapYaml(
     }
   }
 
+  // Pass 1.5: import upstream ChunkEntity + DecalChunk decal entities (and exclude them from Pass 2)
+  const handledChunkEntityUids = new Set<number>();
+  const nextDecUidByGrid = new Map<number, { value: number }>();
+  for (const [gUid, g] of gridsByUid.entries()) {
+    nextDecUidByGrid.set(gUid, { value: g.decals.length + 1 });
+  }
+  for (const grp of entGroups) {
+    if (!grp || typeof grp !== 'object') continue;
+    const list = Array.isArray(grp.entities) ? grp.entities : [];
+    for (const ent of list) {
+      if (!ent || !Array.isArray(ent.components)) continue;
+      const comps = ent.components as Record<string, any>[];
+      const decalChunkComp = comps.find((c) => c?.type === 'DecalChunk');
+      if (!decalChunkComp) continue;
+      const entUid = Number(ent.uid);
+      if (Number.isFinite(entUid)) handledChunkEntityUids.add(entUid);
+      detectedDecalFormat = 'DecalChunk';
+
+      const chunkEntComp = comps.find((c) => c?.type === 'ChunkEntity');
+      const xformComp = comps.find((c) => c?.type === 'Transform');
+      const rootUid = Number(chunkEntComp?.root ?? xformComp?.parent);
+      const ownerGrid = gridsByUid.get(rootUid);
+      if (!ownerGrid) {
+        warnings.push(`DecalChunk (uid ${entUid}) ссылается на неизвестный грид ${rootUid}.`);
+        continue;
+      }
+
+      const nodes = decalChunkComp?.decals?.nodes;
+      if (!Array.isArray(nodes)) {
+        warnings.push(`DecalChunk (uid ${entUid}) имеет неподдерживаемый формат decals.nodes.`);
+        continue;
+      }
+      const ref = nextDecUidByGrid.get(ownerGrid.uid)!;
+      parseDecalNodesInto(nodes, ownerGrid.decals, ref);
+    }
+  }
+
   // Fallback: if no explicit MapGrid found, create one empty grid
   if (gridsByUid.size === 0) {
     warnings.push('В файле не найден компонент MapGrid.');
@@ -1161,6 +1285,7 @@ export function importSS14MapYaml(
       const xform = comps.find((c) => c?.type === 'Transform');
       const parentUid = Number(xform?.parent);
       const origUid = Number(ent.uid);
+      if (handledChunkEntityUids.has(origUid)) continue;
       const grid = gridsByUid.get(parentUid);
       if (!grid) {
         if (Number.isFinite(origUid) && Number.isFinite(parentUid)) {
@@ -1267,6 +1392,7 @@ export function importSS14MapYaml(
     category,
     parallaxId,
     linkedPortsFormat: detectedLinkedPortsFormat,
+    decalFormat: detectedDecalFormat,
     grids,
     atmosFixed,
     stats: {

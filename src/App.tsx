@@ -3230,6 +3230,7 @@ export default function App() {
           activeGridUid={activeGridUid}
           activeParallaxId={activeParallaxId}
           linkedPortsFormat={index.linkedPortsFormat}
+          decalFormat={index.decalFormat}
           entityProtos={entityProtoMap}
           tileProtos={tileProtoMap}
           onImportComplete={handleImportMapComplete}

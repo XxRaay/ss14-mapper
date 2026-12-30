@@ -604,7 +604,7 @@ export class SS14Repository {
       try {
         const cached = JSON.parse(fs.readFileSync(this.cachePath, 'utf-8')) as SS14IndexPayload;
         if (
-          cached.cacheVersion === 13 &&
+          cached.cacheVersion === 14 &&
           cached.ss14Root === this.ss14Root &&
           cached.locale === this.locale &&
           cached.entities?.length > 100 &&
@@ -1129,8 +1129,27 @@ export class SS14Repository {
       linkedPortsFormat = 'object';
     }
 
+    // Detect target repository's decal serialization format:
+    // - Current upstream (`ChunkEntity` + `DecalChunk` entities) -> 'DecalChunk'
+    // - Legacy (`DecalGrid` component on grid entity) -> 'DecalGrid'
+    let decalFormat: 'DecalGrid' | 'DecalChunk' = 'DecalGrid';
+    try {
+      const decalChunkCs = path.join(this.ss14Root, 'Content.Shared', 'Decals', 'DecalChunkComponent.cs');
+      if (fs.existsSync(decalChunkCs)) {
+        decalFormat = 'DecalChunk';
+      } else {
+        const boxPath = path.join(this.ss14Root, 'Resources', 'Maps', 'box.yml');
+        if (fs.existsSync(boxPath)) {
+          const sample = fs.readFileSync(boxPath, 'utf-8');
+          if (/type:\s*DecalChunk\b/.test(sample)) decalFormat = 'DecalChunk';
+        }
+      }
+    } catch {
+      decalFormat = 'DecalGrid';
+    }
+
     const payload: SS14IndexPayload = {
-      cacheVersion: 13,
+      cacheVersion: 14,
       ss14Root: this.ss14Root,
       locale: this.locale,
       loadedAt: new Date().toISOString(),
@@ -1156,6 +1175,7 @@ export class SS14Repository {
       accessLevels: accessLevelsList,
       accessGroups: accessGroupsList,
       linkedPortsFormat,
+      decalFormat,
     };
 
     this.index = payload;

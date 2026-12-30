@@ -165,6 +165,7 @@ export interface ParallaxProto {
 }
 
 export type LinkedPortsFormat = 'tuple' | 'object';
+export type DecalStorageFormat = 'DecalGrid' | 'DecalChunk';
 
 export interface SS14IndexPayload {
   cacheVersion?: number;
@@ -193,6 +194,7 @@ export interface SS14IndexPayload {
   accessLevels?: AccessLevelProto[];
   accessGroups?: AccessGroupProto[];
   linkedPortsFormat?: LinkedPortsFormat;
+  decalFormat?: DecalStorageFormat;
 }
 
 export interface RsiStateMeta {
