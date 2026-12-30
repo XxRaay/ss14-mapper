@@ -532,15 +532,29 @@ function emitDecalNodes(decals: PlacedDecal[], baseIndent: number, out: string[]
   return decUid;
 }
 
-function parseDecalNodesInto(nodes: unknown, out: PlacedDecal[], nextDecUidRef: { value: number }): number {
+function parseDecalNodesInto(
+  nodes: unknown,
+  out: PlacedDecal[],
+  nextDecUidRef: { value: number },
+  missingIdRef?: { count: number }
+): number {
   if (!Array.isArray(nodes)) return 0;
   let added = 0;
   for (const n of nodes) {
     const def = (n as any)?.node;
     const map = (n as any)?.decals;
     if (!def || !map || typeof map !== 'object') continue;
-    const decId = typeof def.id === 'string' ? def.id : '';
-    if (!decId) continue;
+    const rawId = def.id;
+    const decId =
+      typeof rawId === 'string'
+        ? rawId
+        : typeof rawId === 'number' && Number.isFinite(rawId)
+          ? String(rawId)
+          : '';
+    if (!decId) {
+      if (missingIdRef) missingIdRef.count += Object.keys(map).length;
+      continue;
+    }
     const color = typeof def.color === 'string' ? def.color : '#FFFFFFFF';
     const rad = parseAngleRad(def.angle);
     const angleDeg = (((-rad * 180) / Math.PI) % 360 + 360) % 360;
@@ -1112,6 +1126,7 @@ export function importSS14MapYaml(
   let hadAtmos = false;
   let atmosTiles = 0;
   let detectedDecalFormat: DecalStorageFormat | undefined;
+  const missingDecalIdRef = { count: 0 };
 
   const entGroups = Array.isArray(doc.entities) ? doc.entities : [];
 
@@ -1187,7 +1202,7 @@ export function importSS14MapYaml(
       const nextDecUidRef = { value: 1 };
       if (decalGridComp) {
         detectedDecalFormat = detectedDecalFormat ?? 'DecalGrid';
-        parseDecalNodesInto(decalGridComp?.chunkCollection?.nodes, decals, nextDecUidRef);
+        parseDecalNodesInto(decalGridComp?.chunkCollection?.nodes, decals, nextDecUidRef, missingDecalIdRef);
       }
 
       if (atmosComp) {
@@ -1259,8 +1274,12 @@ export function importSS14MapYaml(
         continue;
       }
       const ref = nextDecUidByGrid.get(ownerGrid.uid)!;
-      parseDecalNodesInto(nodes, ownerGrid.decals, ref);
+      parseDecalNodesInto(nodes, ownerGrid.decals, ref, missingDecalIdRef);
     }
+  }
+
+  if (missingDecalIdRef.count > 0) {
+    warnings.push(`Пропущено ${missingDecalIdRef.count} декалей без id.`);
   }
 
   // Fallback: if no explicit MapGrid found, create one empty grid

@@ -122,9 +122,16 @@ export function AccessConfiguratorModal({
     return typeof mc?.name === 'string' && mc.name ? mc.name : proto?.name ?? entity.protoId;
   }, [entity, proto]);
 
+  const isCreatingNewGroup = activeOrIdx >= groups.length && groups.length > 0;
+  const displayedGroupCount = Math.max(1, groups.length + (isCreatingNewGroup ? 1 : 0));
+
   const handleToggleTag = (tag: string) => {
-    const next = toggleAccessInGroup(groups, safeOrIdx, tag);
+    const targetIdx = isCreatingNewGroup ? groups.length : safeOrIdx;
+    const next = toggleAccessInGroup(groups, targetIdx, tag);
     onChangeAccess(next);
+    if (isCreatingNewGroup) {
+      setActiveOrIdx(next.length - 1);
+    }
   };
 
   const handleAddOrGroup = () => {
@@ -137,9 +144,6 @@ export function AccessConfiguratorModal({
     onChangeAccess(next);
     setActiveOrIdx((prev) => Math.max(0, Math.min(prev, next.length - 1)));
   };
-
-  const isCreatingNewGroup = activeOrIdx >= groups.length && groups.length > 0;
-  const displayedGroupCount = Math.max(1, groups.length + (isCreatingNewGroup ? 1 : 0));
 
   return (
     <div

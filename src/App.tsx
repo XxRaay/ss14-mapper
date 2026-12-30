@@ -3398,7 +3398,7 @@ export default function App() {
         };
         return (
           <AccessConfiguratorModal
-            key={`${ent.uid}-${linkRev}`}
+            key={ent.uid}
             uiLang={uiLang}
             entity={ent}
             proto={proto}

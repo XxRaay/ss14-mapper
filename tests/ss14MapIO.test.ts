@@ -617,6 +617,66 @@ entities:
     assert.equal(imp.warnings.length, 2);
   });
 
+  it('imports numeric decal IDs (e.g. crayon digits 0-9) and warns on decals missing id', () => {
+    const yaml = `
+meta:
+  format: 7
+  category: Map
+maps:
+- 1
+grids:
+- 2
+tilemap:
+  0: Space
+entities:
+- proto: ""
+  entities:
+  - uid: 1
+    components:
+    - type: Map
+  - uid: 2
+    components:
+    - type: Transform
+      parent: 1
+    - type: MapGrid
+      chunks: {}
+    - type: DecalGrid
+      chunkCollection:
+        version: 2
+        nodes:
+        - node:
+            color: '#FFFFFFFF'
+            id: 5
+          decals:
+            0: 1.5,2.5
+        - node:
+            color: '#FFFFFFFF'
+            id: 0
+          decals:
+            1: 3.5,4.5
+        - node:
+            color: '#FFFFFFFF'
+          decals:
+            2: 5.5,6.5
+            3: 6.5,7.5
+`;
+    const imp = importSS14MapYaml(yaml, { entityProtos, tileProtos, fixGridAtmos: false });
+    assert.equal(imp.stats.decals, 2);
+    assert.deepEqual(imp.grids[0].decals.map((d) => d.id), ['5', '0']);
+    assert.equal(imp.warnings.length, 1);
+    assert.ok(imp.warnings[0].includes('2'));
+
+    const exp = exportSS14MapYaml(imp.grids, {
+      category: 'Map',
+      fixGridAtmos: false,
+      entityProtos,
+      tileProtos,
+    });
+    const re = importSS14MapYaml(exp.yaml, { entityProtos, tileProtos, fixGridAtmos: false });
+    assert.equal(re.warnings.length, 0);
+    assert.deepEqual(re.grids[0].decals.map((d) => d.id), ['5', '0']);
+  });
+
   it('exports and imports Map-level Parallax component matching SS14 ParallaxComponent', () => {
     const grid: SerializedGridData = {
       uid: 2,
