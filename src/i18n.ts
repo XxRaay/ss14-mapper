@@ -242,6 +242,8 @@ const RU = {
     'Нажмите «Снять с объекта» и кликните по стене, трубе, декали или тайлу, чтобы скопировать его параметры и вставлять на другие объекты или скопировать YAML.',
   renderLightBtn: 'Рендер света (L)',
   darkness: 'Темнота:',
+  parallaxLabel: 'Параллакс карты',
+  parallaxAria: 'Выбрать параллакс карты',
   layerLabels: {
     tiles: 'Тайлы',
     decals: 'Декали',
@@ -540,6 +542,8 @@ const EN: typeof RU = {
     'Click "Pick from object" and click a wall, pipe, decal, or tile to copy its properties and apply them elsewhere or export YAML.',
   renderLightBtn: 'Lighting (L)',
   darkness: 'Darkness:',
+  parallaxLabel: 'Map parallax',
+  parallaxAria: 'Select map parallax',
   layerLabels: {
     tiles: 'Tiles',
     decals: 'Decals',

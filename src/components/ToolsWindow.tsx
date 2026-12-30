@@ -32,6 +32,7 @@ import type {
   MapGridMeta,
   NoiseDecalItem,
   NoiseTileItem,
+  ParallaxProto,
   TileProto,
   ToolPanelTab,
 } from '../types/ss14.ts';
@@ -105,6 +106,9 @@ interface ToolsWindowProps {
   // Layers & Airtight overlay
   layers: LayerVisibility;
   onLayersChange: (next: LayerVisibility) => void;
+  parallaxes: ParallaxProto[];
+  activeParallaxId: string;
+  onParallaxChange: (id: string) => void;
   // Multi-grid management
   grids: Array<MapGridMeta & { tileCount: number; decalCount: number; entityCount: number }>;
   activeGridUid: number;
@@ -771,6 +775,27 @@ export function ToolsWindow(props: ToolsWindowProps) {
         {/* === LAYERS & AIRTIGHT === */}
         {props.activeTab === 'layers' && (
           <>
+            {props.parallaxes.length > 0 && (
+              <div className="flex flex-col gap-1">
+                <label htmlFor="ss14-parallax-select" className="text-[11px] text-[#9fa4b8]">
+                  {t.parallaxLabel} ({props.parallaxes.length})
+                </label>
+                <select
+                  id="ss14-parallax-select"
+                  value={props.activeParallaxId}
+                  onChange={(e) => props.onParallaxChange(e.target.value)}
+                  aria-label={t.parallaxAria}
+                  className="h-7 px-2 font-mono-ss14 text-[11px] rounded-[2px] bg-[#13141a] border border-[#3a3d54] text-[#fff5ee] focus:outline-none focus:border-[#a88b5e]"
+                >
+                  {props.parallaxes.map((p) => (
+                    <option key={p.id} value={p.id}>
+                      {p.id} ({p.layers.length})
+                    </option>
+                  ))}
+                </select>
+              </div>
+            )}
+
             <button
               type="button"
               onClick={() =>

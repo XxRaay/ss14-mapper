@@ -62,16 +62,17 @@ interface PreparedParallaxLayer {
   sizePx: number;
   slowness: number;
   scale: [number, number];
+  tiled: boolean;
+  controlHomePosition?: [number, number];
+  worldHomePosition?: [number, number];
 }
 
 export class SS14ParallaxRenderer {
   private layers: PreparedParallaxLayer[] = [];
-  private initialized = false;
+  private cacheById = new Map<string, PreparedParallaxLayer[]>();
+  private currentId: string | null = null;
 
-  init(configs: ParallaxConfigLayer[]) {
-    if (this.initialized) return;
-    this.initialized = true;
-
+  private buildLayers(configs: ParallaxConfigLayer[], allowEmpty: boolean): PreparedParallaxLayer[] {
     const list: PreparedParallaxLayer[] = [];
     for (const cfg of configs) {
       if (cfg.kind === 'image' && cfg.path) {
@@ -82,6 +83,9 @@ export class SS14ParallaxRenderer {
           sizePx: 480,
           slowness: cfg.slowness,
           scale: cfg.scale,
+          tiled: cfg.tiled !== false,
+          controlHomePosition: cfg.controlHomePosition,
+          worldHomePosition: cfg.worldHomePosition,
         });
       } else if (cfg.kind === 'generated' && cfg.pointLayers?.length) {
         const size = 1536;
@@ -97,7 +101,6 @@ export class SS14ParallaxRenderer {
             const rng = mulberry32(pl.seed);
             ctx.fillStyle = pl.color;
             const ps = Math.max(1, pl.pointSize);
-            // Match SS14's softer 1920px-scaled star density so deep space feels calm and authentic
             const targetCount = Math.max(12, Math.round(pl.count * 0.45));
             let drawn = 0;
             let attempts = 0;
@@ -112,7 +115,6 @@ export class SS14ParallaxRenderer {
               }
               const ox = ps > 1 ? Math.floor(ps / 2) : 0;
               ctx.fillRect(x - ox, y - ox, ps, ps);
-              // Wrap edges seamlessly for tiling
               if (x - ox < 0) ctx.fillRect(x - ox + size, y - ox, ps, ps);
               if (y - ox < 0) ctx.fillRect(x - ox, y - ox + size, ps, ps);
               drawn++;
@@ -125,12 +127,15 @@ export class SS14ParallaxRenderer {
           sizePx: size,
           slowness: cfg.slowness,
           scale: cfg.scale,
+          tiled: cfg.tiled !== false,
+          controlHomePosition: cfg.controlHomePosition,
+          worldHomePosition: cfg.worldHomePosition,
         });
       }
     }
 
-    // Fallback starfield if SS14 parallax config wasn't found
-    if (list.length === 0) {
+    // Only use fallback starfield when caller didn't explicitly choose Blank / empty parallax
+    if (list.length === 0 && !allowEmpty) {
       const size = 512;
       const canvas = document.createElement('canvas');
       canvas.width = size;
@@ -145,10 +150,25 @@ export class SS14ParallaxRenderer {
           ctx.fillRect(x, y, 1, 1);
         }
       }
-      list.push({ kind: 'canvas', canvas, sizePx: size, slowness: 0.99, scale: [1, 1] });
+      list.push({ kind: 'canvas', canvas, sizePx: size, slowness: 0.99, scale: [1, 1], tiled: true });
     }
 
-    this.layers = list;
+    return list;
+  }
+
+  init(configs: ParallaxConfigLayer[], id = 'Default') {
+    this.setParallax(id, configs, configs.length === 0 && id === 'Blank');
+  }
+
+  setParallax(id: string, configs: ParallaxConfigLayer[], allowEmpty = true) {
+    if (this.currentId === id && this.cacheById.has(id)) return;
+    let prepared = this.cacheById.get(id);
+    if (!prepared) {
+      prepared = this.buildLayers(configs, allowEmpty);
+      this.cacheById.set(id, prepared);
+    }
+    this.currentId = id;
+    this.layers = prepared;
   }
 
   draw(
@@ -163,7 +183,6 @@ export class SS14ParallaxRenderer {
     ctx.fillStyle = '#030306';
     ctx.fillRect(0, 0, viewW, viewH);
 
-    // Subtle visual parallax factor matching SS14's eye panning in world units
     for (const layer of this.layers) {
       const img =
         layer.kind === 'canvas'
@@ -178,27 +197,50 @@ export class SS14ParallaxRenderer {
       const baseW = layer.kind === 'canvas' ? layer.sizePx : (img as HTMLImageElement).naturalWidth || layer.sizePx;
       const baseH = layer.kind === 'canvas' ? layer.sizePx : (img as HTMLImageElement).naturalHeight || layer.sizePx;
 
-      // Exact SS14 ParallaxOverlay formula:
-      // size = (texSize / 32) * scale (in world units) -> scaled to screen with gentle clamp so stars stay crisp
-      const parallaxSpeed = 1 - layer.slowness; // 0.002 .. 0.016
+      // Ground/planet surface parallaxes (slowness === 0) lock cleanly to world tiles!
+      if (layer.slowness === 0 && layer.tiled) {
+        const drawW = (baseW / 32) * tilePx * layer.scale[0];
+        const drawH = (baseH / 32) * tilePx * layer.scale[1];
+        if (drawW < 1 || drawH < 1) continue;
+        const offsetX = ((-camX * tilePx + viewW / 2) % drawW + drawW) % drawW;
+        const offsetY = ((camY * tilePx + viewH / 2) % drawH + drawH) % drawH;
+        const prevSmooth = ctx.imageSmoothingEnabled;
+        ctx.imageSmoothingEnabled = false;
+        ctx.globalAlpha = 1;
+        for (let x = offsetX - drawW; x < viewW; x += drawW) {
+          for (let y = offsetY - drawH; y < viewH; y += drawH) {
+            ctx.drawImage(img as CanvasImageSource, Math.floor(x), Math.floor(y), Math.ceil(drawW), Math.ceil(drawH));
+          }
+        }
+        ctx.imageSmoothingEnabled = prevSmooth;
+        continue;
+      }
+
+      const parallaxSpeed = Math.max(0, 1 - layer.slowness);
       const drawW = baseW * layer.scale[0] * (layer.kind === 'image' ? 1.5 : 1);
       const drawH = baseH * layer.scale[1] * (layer.kind === 'image' ? 1.5 : 1);
-
-      // Shift proportionally to camera world position * tilePx * (1 - slowness) * feel multiplier
-      const offsetX = ((-camX * tilePx * parallaxSpeed * 12) % drawW + drawW) % drawW;
-      const offsetY = ((camY * tilePx * parallaxSpeed * 12) % drawH + drawH) % drawH;
+      if (drawW < 1 || drawH < 1) continue;
 
       const prevSmooth = ctx.imageSmoothingEnabled;
       ctx.imageSmoothingEnabled = false;
-      if (layer.kind === 'image') {
-        ctx.globalAlpha = 0.9;
-      } else {
-        ctx.globalAlpha = 0.72;
-      }
+      ctx.globalAlpha = layer.kind === 'image' ? 0.9 : 0.72;
 
-      for (let x = offsetX - drawW; x < viewW; x += drawW) {
-        for (let y = offsetY - drawH; y < viewH; y += drawH) {
-          ctx.drawImage(img as CanvasImageSource, Math.floor(x), Math.floor(y), drawW, drawH);
+      if (!layer.tiled) {
+        // Non-tiled parallax element (e.g. planets, moons in PlasmaStation / ArcaneStation!)
+        const homeX = layer.worldHomePosition?.[0] ?? 0;
+        const homeY = layer.worldHomePosition?.[1] ?? 0;
+        const ctrlX = layer.controlHomePosition?.[0] ?? 0;
+        const ctrlY = layer.controlHomePosition?.[1] ?? 0;
+        const px = viewW / 2 + ctrlX * 0.6 - (camX - homeX) * tilePx * parallaxSpeed * 12 - drawW / 2;
+        const py = viewH / 2 - ctrlY * 0.35 + (camY - homeY) * tilePx * parallaxSpeed * 12 - drawH / 2;
+        ctx.drawImage(img as CanvasImageSource, Math.floor(px), Math.floor(py), drawW, drawH);
+      } else {
+        const offsetX = ((-camX * tilePx * parallaxSpeed * 12) % drawW + drawW) % drawW;
+        const offsetY = ((camY * tilePx * parallaxSpeed * 12) % drawH + drawH) % drawH;
+        for (let x = offsetX - drawW; x < viewW; x += drawW) {
+          for (let y = offsetY - drawH; y < viewH; y += drawH) {
+            ctx.drawImage(img as CanvasImageSource, Math.floor(x), Math.floor(y), drawW, drawH);
+          }
         }
       }
 

@@ -127,9 +127,18 @@ export interface ParallaxConfigLayer {
   id?: string;
   slowness: number;
   scale: [number, number];
+  tiled?: boolean;
+  controlHomePosition?: [number, number];
+  worldHomePosition?: [number, number];
+  scrolling?: [number, number];
   pointLayers?: ParallaxPointLayer[];
   clearColor?: string;
   toAlpha?: boolean;
+}
+
+export interface ParallaxProto {
+  id: string;
+  layers: ParallaxConfigLayer[];
 }
 
 export interface SS14IndexPayload {
@@ -143,6 +152,7 @@ export interface SS14IndexPayload {
     entities: number;
     decals: number;
     palettes: number;
+    parallaxes?: number;
     entityFiles: number;
     ftlEntries: number;
     errors: number;
@@ -152,6 +162,7 @@ export interface SS14IndexPayload {
   decals: DecalProto[];
   palettes: ColorPaletteDef[];
   parallax: ParallaxConfigLayer[];
+  parallaxes?: ParallaxProto[];
 }
 
 export interface RsiStateMeta {

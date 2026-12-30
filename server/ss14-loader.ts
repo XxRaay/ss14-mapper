@@ -8,6 +8,7 @@ import type {
   IconSmoothDef,
   ParallaxConfigLayer,
   ParallaxPointLayer,
+  ParallaxProto,
   RsiMeta,
   SmoothMode,
   SpriteLayerDef,
@@ -318,36 +319,54 @@ function parseSimpleTomlParallax(text: string): {
   return { clearColor, toAlpha, pointLayers };
 }
 
-function loadParallax(ss14Root: string): ParallaxConfigLayer[] {
-  const defaultPath = path.join(ss14Root, 'Resources', 'Prototypes', 'Parallaxes', 'default.yml');
-  if (!fs.existsSync(defaultPath)) return [];
-  const docs = safeLoadYaml(fs.readFileSync(defaultPath, 'utf-8')) as Record<string, any>[];
-  const def = docs.find((d) => d && d.type === 'parallax' && d.id === 'Default');
-  if (!def || !Array.isArray(def.layers)) return [];
-
+function parseParallaxLayers(
+  ss14Root: string,
+  rawLayers: unknown,
+  tomlCache: Map<string, { clearColor?: string; toAlpha: boolean; pointLayers: ParallaxPointLayer[] }>
+): ParallaxConfigLayer[] {
+  if (!Array.isArray(rawLayers)) return [];
   const result: ParallaxConfigLayer[] = [];
-  for (const layer of def.layers) {
+  for (const layer of rawLayers) {
+    if (!layer || typeof layer !== 'object') continue;
     const slowness = Number(layer.slowness ?? 1);
     const scale = parseVec2(layer.scale) ?? [1, 1];
+    const tiled = layer.tiled === false ? false : undefined;
+    const controlHomePosition = parseVec2(layer.controlHomePosition) ?? undefined;
+    const worldHomePosition = parseVec2(layer.worldHomePosition) ?? undefined;
+    const scrolling = parseVec2(layer.scrolling) ?? undefined;
     const tex = layer.texture;
     if (!tex || typeof tex !== 'object') continue;
     if (tex.path) {
+      const normalized = normalizeTexPath(tex.path);
+      if (!normalized) continue;
       result.push({
         kind: 'image',
-        path: normalizeTexPath(tex.path),
+        path: normalized,
         slowness,
         scale,
+        ...(tiled === false ? { tiled: false } : {}),
+        ...(controlHomePosition ? { controlHomePosition } : {}),
+        ...(worldHomePosition ? { worldHomePosition } : {}),
+        ...(scrolling ? { scrolling } : {}),
       });
     } else if (tex.configPath) {
       const cfgRel = String(tex.configPath).replace(/^\//, '').replace(/\//g, path.sep);
       const cfgFull = path.join(ss14Root, 'Resources', cfgRel);
-      if (fs.existsSync(cfgFull)) {
-        const parsed = parseSimpleTomlParallax(fs.readFileSync(cfgFull, 'utf-8'));
+      let parsed = tomlCache.get(cfgFull);
+      if (!parsed && fs.existsSync(cfgFull)) {
+        parsed = parseSimpleTomlParallax(fs.readFileSync(cfgFull, 'utf-8'));
+        tomlCache.set(cfgFull, parsed);
+      }
+      if (parsed) {
         result.push({
           kind: 'generated',
           id: tex.id,
           slowness,
           scale,
+          ...(tiled === false ? { tiled: false } : {}),
+          ...(controlHomePosition ? { controlHomePosition } : {}),
+          ...(worldHomePosition ? { worldHomePosition } : {}),
+          ...(scrolling ? { scrolling } : {}),
           clearColor: parsed.clearColor,
           toAlpha: parsed.toAlpha,
           pointLayers: parsed.pointLayers,
@@ -581,7 +600,7 @@ export class SS14Repository {
       try {
         const cached = JSON.parse(fs.readFileSync(this.cachePath, 'utf-8')) as SS14IndexPayload;
         if (
-          cached.cacheVersion === 7 &&
+          cached.cacheVersion === 8 &&
           cached.ss14Root === this.ss14Root &&
           cached.locale === this.locale &&
           cached.entities?.length > 100 &&
@@ -624,6 +643,7 @@ export class SS14Repository {
     const rawEntities = new Map<string, RawProto>();
     const decals: DecalProto[] = [];
     const palettes: ColorPaletteDef[] = [];
+    const rawParallaxes = new Map<string, Record<string, any>>();
     let entityFileCount = 0;
 
     for (const file of allProtoFiles) {
@@ -640,7 +660,7 @@ export class SS14Repository {
         continue;
       }
 
-      if (!/type:\s*(entity|tile|entityCategory|decal|palette)\b/.test(txt)) continue;
+      if (!/type:\s*(entity|tile|entityCategory|decal|palette|parallax)\b/.test(txt)) continue;
 
       let docs: Record<string, any>[];
       try {
@@ -692,6 +712,8 @@ export class SS14Repository {
             snapCardinals: Boolean(doc.defaultSnap ?? doc.snapCardinals),
             defaultCleanable: Boolean(doc.defaultCleanable),
           });
+        } else if (doc.type === 'parallax') {
+          rawParallaxes.set(doc.id, doc);
         } else if (doc.type === 'palette') {
           if (doc.colors && typeof doc.colors === 'object') {
             const colors: Array<{ name: string; hex: string }> = [];
@@ -970,10 +992,27 @@ export class SS14Repository {
       return a.name.localeCompare(b.name, 'ru');
     });
 
-    const parallax = loadParallax(this.ss14Root);
+    // Parse ALL parallax prototypes discovered anywhere in Resources/Prototypes/**/*.yml
+    const tomlCache = new Map<string, { clearColor?: string; toAlpha: boolean; pointLayers: ParallaxPointLayer[] }>();
+    const parallaxes: ParallaxProto[] = [];
+    for (const [id, doc] of rawParallaxes.entries()) {
+      const layerSource = Array.isArray(doc.layers) ? doc.layers : Array.isArray(doc.layersLQ) ? doc.layersLQ : [];
+      parallaxes.push({
+        id,
+        layers: parseParallaxLayers(this.ss14Root, layerSource, tomlCache),
+      });
+    }
+    parallaxes.sort((a, b) => {
+      if (a.id === 'Default') return -1;
+      if (b.id === 'Default') return 1;
+      if (a.id === 'Blank') return -1;
+      if (b.id === 'Blank') return 1;
+      return a.id.localeCompare(b.id);
+    });
+    const parallax = parallaxes.find((p) => p.id === 'Default')?.layers ?? parallaxes[0]?.layers ?? [];
 
     const payload: SS14IndexPayload = {
-      cacheVersion: 7,
+      cacheVersion: 8,
       ss14Root: this.ss14Root,
       locale: this.locale,
       loadedAt: new Date().toISOString(),
@@ -983,6 +1022,7 @@ export class SS14Repository {
         entities: entities.length,
         decals: decals.length,
         palettes: palettes.length,
+        parallaxes: parallaxes.length,
         entityFiles: entityFiles.length,
         ftlEntries: ftlMap.size,
         errors,
@@ -992,6 +1032,7 @@ export class SS14Repository {
       decals,
       palettes,
       parallax,
+      parallaxes,
     };
 
     this.index = payload;

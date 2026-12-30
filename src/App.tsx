@@ -198,6 +198,13 @@ export default function App() {
     cleanable: true,
   });
   const [layers, setLayers] = useState<LayerVisibility>(DEFAULT_LAYERS);
+  const [activeParallaxId, setActiveParallaxId] = useState<string>(() => {
+    try {
+      return localStorage.getItem('ss14-mapper-parallax') || 'Default';
+    } catch {
+      return 'Default';
+    }
+  });
   const [clearConfirm, setClearConfirm] = useState(false);
   const [savedNotice, setSavedNotice] = useState(false);
   const [mapIOMode, setMapIOMode] = useState<'export' | 'import' | null>(null);
@@ -930,7 +937,22 @@ export default function App() {
         }
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
         const payload = (await res.json()) as SS14IndexPayload;
-        parallaxRef.current.init(payload.parallax);
+        const allP = payload.parallaxes ?? [];
+        const savedId = (() => {
+          try {
+            return localStorage.getItem('ss14-mapper-parallax') || 'Default';
+          } catch {
+            return 'Default';
+          }
+        })();
+        const chosen = allP.find((p) => p.id === savedId) ?? allP.find((p) => p.id === 'Default') ?? null;
+        if (chosen) {
+          parallaxRef.current.setParallax(chosen.id, chosen.layers, true);
+          setActiveParallaxId(chosen.id);
+        } else {
+          parallaxRef.current.init(payload.parallax, 'Default');
+          setActiveParallaxId('Default');
+        }
         setIndex(payload);
 
         // Preselect Steel Floor only if nothing selected yet
@@ -2894,6 +2916,21 @@ export default function App() {
           onCompApplyMaskChange={setCompApplyMask}
           layers={layers}
           onLayersChange={setLayers}
+          parallaxes={index.parallaxes ?? []}
+          activeParallaxId={activeParallaxId}
+          onParallaxChange={(id) => {
+            setActiveParallaxId(id);
+            try {
+              localStorage.setItem('ss14-mapper-parallax', id);
+            } catch {
+              // ignore
+            }
+            const found = (index.parallaxes ?? []).find((p) => p.id === id);
+            if (found) {
+              parallaxRef.current.setParallax(found.id, found.layers, true);
+              scheduleRender();
+            }
+          }}
           grids={gridsSummary}
           activeGridUid={activeGridUid}
           onSelectGrid={handleSelectGrid}
