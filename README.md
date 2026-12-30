@@ -3,6 +3,7 @@
 [![CI](https://img.shields.io/github/actions/workflow/status/XxRaay/ss14-mapper/ci.yml?branch=main&label=CI)](.github/workflows/ci.yml)
 [![Node.js](https://img.shields.io/badge/Node.js-24%20LTS%20%2822.18%2B%29-339933?logo=node.js&logoColor=white)](https://nodejs.org/)
 [![SS14 Repo](https://img.shields.io/badge/SS14%20Repo-Required-1f6feb)](https://github.com/space-wizards/space-station-14)
+[![Tested Forks](https://img.shields.io/badge/Tested%20Forks-13%20%7C%204101%2F4107%20maps-2ea043)](#tested-forks)
 [![.NET](https://img.shields.io/badge/.NET%20SDK-Not%20Required-6e7681)](#requirements)
 [![Platform](https://img.shields.io/badge/OS-Windows%20%7C%20Linux%20%7C%20macOS-555555)](#requirements)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
@@ -63,10 +64,11 @@ npm run dev
     - **Layers & Overlays**: toggle entity layers, **Airtight + hull-breach** visualization, **fixgridatmos** overlay, and **PointLight** raycasted wall-shadow lighting (`L`).
     - **Grids**: full multi-grid management and true SS14 **GridSplit** semantics (4-connected island splitting).
 - **1:1 Auto-Tiling & Atmos Pipes**:
-  - `IconSmooth` (`Corners`, `CardinalFlags`, `Diagonal`) and `CableVisualizer` (`WireVisDirFlags`).
+  - `IconSmooth` (legacy `Corners` / `CardinalFlags` / `Diagonal` and upstream/Corvax `CornerSpriteSmoothing` / `CardinalCornerSpriteSmoothing`) and `CableVisualizer` (`WireVisDirFlags`).
   - `PipeAppearance` with `Primary / Alt1 / Alt2` layers, gas color tinting, flange caps, and auto-shape.
 - **Real SS14 Map `.yml` v7 / v6 Export & Import**:
   - Syntax-highlighted YAML preview.
+  - Supports both `DecalGrid` and upstream `ChunkEntity` + `DecalChunk` formats, as well as both tuple and `{ source, sink }` `DeviceLinkSource.linkedPorts` formats.
   - Full `Map` (with `MapEntity` and multiple grids) and `Grid` (single active grid, no `MapEntity`) support.
   - Accurate `fixgridatmos` (`GridAtmosphere` v2 with all 9 gas mixtures and `AtmosFixMarker` modes `0..8`).
   - Auto-split disconnected tile islands into separate grids on `Map` export.
@@ -74,6 +76,30 @@ npm run dev
   - 16×16 chunked spatial index, viewport culling, zoom LOD, adaptive shadow raycasting, and autosave to `localStorage`.
 - **Bilingual UI (RU / EN) & Locale Switcher**:
   - Switch both interface language and SS14 prototype locale at any time via the Settings gear button.
+
+---
+
+## Tested Forks
+
+Bulk compatibility check run locally against **13 popular SS14 repositories** — **4,101 / 4,107 maps** imported cleanly (`99.85%`), with **4,101 / 4,101 lossless round-trips** (export → re-import, `0` mismatches, `0` failures) across **8.1M tiles**, **11.7M entities**, and **2.4M decals** (`emptyBase: 0` on all 13 forks):
+
+| Fork | Repository | Index (`tiles / entities / decals`) | Walls | Maps OK / Total | Round-Trip OK | Formats | Notes |
+|---|---|---|---:|---:|---:|---|---|
+| **WizDen (upstream)** | `space-wizards/space-station-14` | `129 / 9,493 / 750` | 137 | **217 / 217** | 217 | `v7, v6` | `DecalChunk` + `DecalGrid`, `cw1` / `cardinal` smoothing |
+| **Corvax** | `space-syndicate/space-station-14` | `159 / 9,870 / 786` | 138 | **287 / 287** | 287 | `v7, v6` | `DecalChunk` + `DecalGrid`, `cw1` / `cardinal` smoothing |
+| **RMC-14** | `RMC-14/RMC-14` | `2,251 / 23,569 / 1,166` | 1,446 | **428 / 428** | 428 | `v7, v6` | `DecalGrid` + `DecalChunk` |
+| **Impstation** | `impstation/imp-station-14` | `256 / 13,882 / 892` | 229 | **389 / 389** | 389 | `v7, v6` | — |
+| **Backmen** | `Rxup/space-station-14` | `196 / 13,049 / 742` | 208 | **375 / 375** | 375 | `v7` | — |
+| **Delta-V** | `DeltaV-Station/Delta-v` | `318 / 13,519 / 810` | 251 | **360 / 360** | 360 | `v7, v6` | — |
+| **Starlight** | `ss14Starlight/space-station-14` | `276 / 17,200 / 1,215` | 270 | **356 / 356** | 356 | `v7, v6` | 10 non-map protos skipped (`!Append` / `!Remove` / `!PartialOnly`) |
+| **Goob Station** | `Goob-Station/Goob-Station` | `389 / 15,621 / 735` | 279 | **302 / 302** | 302 | `v7, v6` | — |
+| **Einstein Engines** | `Simple-Station/Einstein-Engines` | `287 / 12,782 / 918` | 364 | **249 / 249** | 249 | `v6, v7` | — |
+| **Funky Station** | `funky-station/funky-station` | `149 / 11,295 / 995` | 219 | **235 / 235** | 235 | `v7, v6` | — |
+| **Frontier Station** | `new-frontiers-14/frontier-station-14` | `177 / 15,816 / 722` | 590 | **386 / 387** | 386 | `v7, v6` | 1 broken upstream map (`Test/test_teg.yml`, duplicate YAML key) |
+| **Corvax Frontier** | `Corvax-Frontier/corvax-frontier-14` | `137 / 10,942 / 680` | 317 | **288 / 289** | 288 | `v6, v5` | 1 broken map (`Test/test_teg.yml`), 2 legacy `v5` chunk warnings |
+| **Imperial Space** | `imperial-space/SS14-public` | `209 / 13,840 / 897` | 241 | **229 / 233** | 229 | `v7, v6` | 4 maps in repo contain unresolved git merge conflict markers |
+
+> All 6 skipped maps across 4,107 files are malformed YAML files committed in those upstream repos (unresolved `<<<<<<< HEAD` markers or duplicate `type: Transform` keys), not editor failures.
 
 ---
 
