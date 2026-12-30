@@ -56,6 +56,7 @@ import { SetupModal } from './components/SetupModal.tsx';
 import { getMessages, localeToUiLang, type UiLang } from './i18n.ts';
 import type { ImportResult } from './engine/ss14MapIO.ts';
 import { splitGridIntoConnectedIslands } from './engine/gridSplit.ts';
+import { applyWorldTileOp, gridBaseX, gridBaseY } from './engine/gridOps.ts';
 import { DecalIcon, EntityIcon, TileIcon } from './components/SpritePreview.tsx';
 
 type HistoryEntry =
@@ -66,6 +67,7 @@ type HistoryEntry =
   | { kind: 'decal-add'; dec: PlacedDecal }
   | { kind: 'decal-remove'; dec: PlacedDecal }
   | { kind: 'decal-update'; uid: number; prev: PlacedDecal; next: PlacedDecal }
+  | { kind: 'grid-snapshot'; prevGrids: SerializedGridData[]; prevActiveUid: number; nextGrids: SerializedGridData[]; nextActiveUid: number }
   | { kind: 'batch'; ops: HistoryEntry[] };
 
 const FAVS_STORAGE_KEY = 'ss14-mapper-favs-v1';
@@ -203,26 +205,15 @@ export default function App() {
   const saveTimerRef = useRef<number | null>(null);
   const worldVersionRef = useRef(1);
 
-  // Multi-grid management (saved in localStorage + SS14 .yml `grids:`!)
-  const defaultGrid: SerializedGridData = {
-    uid: 2,
-    name: 'grid-main',
-    offsetX: 0,
-    offsetY: 0,
-    isShuttle: false,
-    hasAtmos: true,
-    visible: true,
-    tiles: new Map(),
-    decals: [],
-    entities: [],
-  };
-  const gridsListRef = useRef<SerializedGridData[]>([defaultGrid]);
-  const [activeGridUid, setActiveGridUid] = useState<number>(2);
-  const activeGridUidRef = useRef<number>(2);
+  // Multi-grid management (starts truly empty with 0 grids, matching SS14 empty map!)
+  const gridsListRef = useRef<SerializedGridData[]>([]);
+  const [activeGridUid, setActiveGridUid] = useState<number>(0);
+  const activeGridUidRef = useRef<number>(0);
   activeGridUidRef.current = activeGridUid;
-  const [gridsSummary, setGridsSummary] = useState<Array<MapGridMeta & { tileCount: number; decalCount: number; entityCount: number }>>([
-    { uid: 2, name: 'grid-main', offsetX: 0, offsetY: 0, isShuttle: false, hasAtmos: true, visible: true, tileCount: 0, decalCount: 0, entityCount: 0 },
-  ]);
+  const [gridsSummary, setGridsSummary] = useState<Array<MapGridMeta & { tileCount: number; decalCount: number; entityCount: number }>>([]);
+  const [autoMergeOnBridge, setAutoMergeOnBridge] = useState(true);
+  const autoMergeOnBridgeRef = useRef(true);
+  autoMergeOnBridgeRef.current = autoMergeOnBridge;
 
   const shapeDragRef = useRef<{ x0: number; y0: number; x1: number; y1: number; kind: ShapeKind; target: 'tile' | 'entity' | 'decal' } | null>(null);
   const noiseDragRectRef = useRef<{ x0: number; y0: number; x1: number; y1: number } | null>(null);
@@ -242,7 +233,7 @@ export default function App() {
   const [decalCleanable, setDecalCleanable] = useState(false);
   const [replaceMode, setReplaceMode] = useState(true);
   const [placementMode, setPlacementMode] = useState<PlacementModeOption>('Default');
-  const [pipeColor, setPipeColor] = useState('#4479CC'); // SS14 Distribution blue default
+  const [pipeColor, setPipeColor] = useState('#0055CC'); // SS14 SprayPainter distro default
   const [pipeLayer, setPipeLayer] = useState<0 | 1 | 2>(0);
   const [pipeAutoShape, setPipeAutoShape] = useState(true);
   const [rotation, setRotation] = useState(0); // 0=South, 1=West, 2=North, 3=East
@@ -571,6 +562,10 @@ export default function App() {
             const ag = gridsListRef.current.find((g) => g.uid === activeGridUidRef.current);
             return ag ? { x: ag.offsetX, y: ag.offsetY } : { x: 0, y: 0 };
           })(),
+          activeGridVisible: (() => {
+            const ag = gridsListRef.current.find((g) => g.uid === activeGridUidRef.current);
+            return ag ? ag.visible : true;
+          })(),
           worldVersion: worldVersionRef.current,
         }
       );
@@ -585,26 +580,22 @@ export default function App() {
       return;
     }
     setClearConfirm(false);
-    tilesRef.current.clear();
+    const prevActive = gridsListRef.current.find((g) => g.uid === activeGridUidRef.current);
+    const prevOffX = prevActive?.offsetX ?? 0;
+    const prevOffY = prevActive?.offsetY ?? 0;
+    camRef.current.x += prevOffX;
+    camRef.current.y += prevOffY;
+    hoverRef.current.worldX += prevOffX;
+    hoverRef.current.worldY += prevOffY;
+    hoverRef.current.tileX = Math.floor(hoverRef.current.worldX + 0.5);
+    hoverRef.current.tileY = Math.floor(hoverRef.current.worldY + 0.5);
+    tilesRef.current = new Map();
     decalsRef.current = [];
     entitiesRef.current = [];
     entityByTileRef.current.clear();
-    gridsListRef.current = [
-      {
-        uid: 2,
-        name: 'grid-main',
-        offsetX: 0,
-        offsetY: 0,
-        isShuttle: false,
-        hasAtmos: true,
-        visible: true,
-        tiles: tilesRef.current,
-        decals: decalsRef.current,
-        entities: entitiesRef.current,
-      },
-    ];
-    setActiveGridUid(2);
-    activeGridUidRef.current = 2;
+    gridsListRef.current = [];
+    setActiveGridUid(0);
+    activeGridUidRef.current = 0;
     refreshGridsSummary();
     undoStackRef.current = [];
     redoStackRef.current = [];
@@ -625,8 +616,17 @@ export default function App() {
     (uid: number) => {
       if (uid === activeGridUidRef.current) return;
       flushActiveGridToList();
+      const prev = gridsListRef.current.find((g) => g.uid === activeGridUidRef.current);
       const target = gridsListRef.current.find((g) => g.uid === uid);
       if (!target) return;
+      const dx = (prev?.offsetX ?? 0) - target.offsetX;
+      const dy = (prev?.offsetY ?? 0) - target.offsetY;
+      camRef.current.x += dx;
+      camRef.current.y += dy;
+      hoverRef.current.worldX += dx;
+      hoverRef.current.worldY += dy;
+      hoverRef.current.tileX = Math.floor(hoverRef.current.worldX + 0.5);
+      hoverRef.current.tileY = Math.floor(hoverRef.current.worldY + 0.5);
       activeGridUidRef.current = uid;
       setActiveGridUid(uid);
       tilesRef.current = target.tiles;
@@ -647,6 +647,68 @@ export default function App() {
       scheduleRender();
     },
     [flushActiveGridToList, rebuildEntitySpatialIndex, refreshGridsSummary, scheduleRender]
+  );
+
+  const cloneGridsSnapshot = useCallback((): SerializedGridData[] => {
+    flushActiveGridToList();
+    return gridsListRef.current.map((g) => ({
+      ...g,
+      tiles: new Map(g.tiles),
+      decals: g.decals.map((d) => ({ ...d })),
+      entities: g.entities.map((e) => ({ ...e })),
+    }));
+  }, [flushActiveGridToList]);
+
+  const applyGridsState = useCallback(
+    (nextGrids: SerializedGridData[], nextActiveUid: number) => {
+      const prevActive = gridsListRef.current.find((g) => g.uid === activeGridUidRef.current);
+      const prevOffX = prevActive?.offsetX ?? 0;
+      const prevOffY = prevActive?.offsetY ?? 0;
+      gridsListRef.current = nextGrids;
+      const nextActive = nextGrids.find((g) => g.uid === nextActiveUid) ?? nextGrids[0];
+      if (!nextActive) {
+        camRef.current.x += prevOffX;
+        camRef.current.y += prevOffY;
+        hoverRef.current.worldX += prevOffX;
+        hoverRef.current.worldY += prevOffY;
+        hoverRef.current.tileX = Math.floor(hoverRef.current.worldX + 0.5);
+        hoverRef.current.tileY = Math.floor(hoverRef.current.worldY + 0.5);
+        activeGridUidRef.current = 0;
+        setActiveGridUid(0);
+        tilesRef.current = new Map();
+        decalsRef.current = [];
+        entitiesRef.current = [];
+        entityByTileRef.current.clear();
+        worldVersionRef.current += 1;
+        setCounts({ tiles: 0, decals: 0, entities: 0 });
+        refreshGridsSummary();
+        return;
+      }
+      const dx = prevOffX - nextActive.offsetX;
+      const dy = prevOffY - nextActive.offsetY;
+      if (Math.abs(dx) > 1e-9 || Math.abs(dy) > 1e-9) {
+        camRef.current.x += dx;
+        camRef.current.y += dy;
+        hoverRef.current.worldX += dx;
+        hoverRef.current.worldY += dy;
+        hoverRef.current.tileX = Math.floor(hoverRef.current.worldX + 0.5);
+        hoverRef.current.tileY = Math.floor(hoverRef.current.worldY + 0.5);
+      }
+      activeGridUidRef.current = nextActive.uid;
+      setActiveGridUid(nextActive.uid);
+      tilesRef.current = nextActive.tiles;
+      decalsRef.current = nextActive.decals;
+      entitiesRef.current = nextActive.entities;
+      rebuildEntitySpatialIndex();
+      worldVersionRef.current += 1;
+      setCounts({
+        tiles: nextActive.tiles.size,
+        decals: nextActive.decals.length,
+        entities: nextActive.entities.length,
+      });
+      refreshGridsSummary();
+    },
+    [rebuildEntitySpatialIndex, refreshGridsSummary]
   );
 
   const handleAddGrid = useCallback(() => {
@@ -714,17 +776,41 @@ export default function App() {
 
   const handleDeleteGrid = useCallback(
     (uid: number) => {
-      if (gridsListRef.current.length <= 1) return;
       flushActiveGridToList();
+      const prevOffX = gridsListRef.current.find((g) => g.uid === activeGridUidRef.current)?.offsetX ?? 0;
+      const prevOffY = gridsListRef.current.find((g) => g.uid === activeGridUidRef.current)?.offsetY ?? 0;
       gridsListRef.current = gridsListRef.current.filter((g) => g.uid !== uid);
-      if (activeGridUidRef.current === uid) {
+      if (gridsListRef.current.length === 0) {
+        camRef.current.x += prevOffX;
+        camRef.current.y += prevOffY;
+        hoverRef.current.worldX += prevOffX;
+        hoverRef.current.worldY += prevOffY;
+        hoverRef.current.tileX = Math.floor(hoverRef.current.worldX + 0.5);
+        hoverRef.current.tileY = Math.floor(hoverRef.current.worldY + 0.5);
+        activeGridUidRef.current = 0;
+        setActiveGridUid(0);
+        tilesRef.current = new Map();
+        decalsRef.current = [];
+        entitiesRef.current = [];
+        entityByTileRef.current.clear();
+        setCounts({ tiles: 0, decals: 0, entities: 0 });
+      } else if (activeGridUidRef.current === uid) {
         const next = gridsListRef.current[0];
+        const dx = prevOffX - next.offsetX;
+        const dy = prevOffY - next.offsetY;
+        camRef.current.x += dx;
+        camRef.current.y += dy;
+        hoverRef.current.worldX += dx;
+        hoverRef.current.worldY += dy;
+        hoverRef.current.tileX = Math.floor(hoverRef.current.worldX + 0.5);
+        hoverRef.current.tileY = Math.floor(hoverRef.current.worldY + 0.5);
         activeGridUidRef.current = next.uid;
         setActiveGridUid(next.uid);
         tilesRef.current = next.tiles;
         decalsRef.current = next.decals;
         entitiesRef.current = next.entities;
         rebuildEntitySpatialIndex();
+        setCounts({ tiles: next.tiles.size, decals: next.decals.length, entities: next.entities.length });
       }
       refreshGridsSummary();
       worldVersionRef.current += 1;
@@ -1113,6 +1199,16 @@ export default function App() {
           const idx = decalsRef.current.findIndex((d) => d.uid === op.dec.uid);
           if (idx >= 0) decalsRef.current.splice(idx, 1);
         }
+      } else if (op.kind === 'grid-snapshot') {
+        const snap = direction === 'undo' ? op.prevGrids : op.nextGrids;
+        const targetUid = direction === 'undo' ? op.prevActiveUid : op.nextActiveUid;
+        const restored = snap.map((g) => ({
+          ...g,
+          tiles: new Map(g.tiles),
+          decals: g.decals.map((d) => ({ ...d })),
+          entities: g.entities.map((e) => ({ ...e })),
+        }));
+        applyGridsState(restored, targetUid);
       } else if (op.kind === 'batch') {
         if (direction === 'undo') {
           for (let i = op.ops.length - 1; i >= 0; i--) applySingleOp(op.ops[i], 'undo');
@@ -1121,7 +1217,7 @@ export default function App() {
         }
       }
     },
-    [indexEntityIntoTile, unindexEntityFromTile]
+    [indexEntityIntoTile, unindexEntityFromTile, applyGridsState]
   );
 
   const handleUndo = useCallback(() => {
@@ -1144,37 +1240,94 @@ export default function App() {
 
   const placeTileAt = useCallback(
     (centerX: number, centerY: number, tileProto: TileProto | null) => {
+      flushActiveGridToList();
       const half = stateRef.current.tileBrushSize === 3 ? 1 : 0;
-      let changed = false;
+      const startActive = gridsListRef.current.find((g) => g.uid === activeGridUidRef.current);
+      const baseWX = startActive ? gridBaseX(startActive) : 0;
+      const baseWY = startActive ? gridBaseY(startActive) : 0;
+
+      // Compute world coordinates up front so a 3x3 brush stays aligned even if a grid is created/switched
+      const targets: Array<{ wx: number; wy: number; lx: number; ly: number }> = [];
       for (let dy = -half; dy <= half; dy++) {
         for (let dx = -half; dx <= half; dx++) {
-          const tx = centerX + dx;
-          const ty = centerY + dy;
-          const k = tileKey(tx, ty);
-          const prev = tilesRef.current.get(k);
-          if (!tileProto || tileProto.isSpace) {
-            if (!prev) continue;
-            tilesRef.current.delete(k);
-            recordOp({ kind: 'tile', key: k, prev, next: undefined });
-            changed = true;
-          } else {
-            if (prev && prev.id === tileProto.id) continue;
-            const next: PlacedTile = {
-              id: tileProto.id,
-              variant: hashTileVariant(tx, ty, tileProto.variants),
-            };
-            tilesRef.current.set(k, next);
-            recordOp({ kind: 'tile', key: k, prev, next });
-            changed = true;
-          }
+          const lx = centerX + dx;
+          const ly = centerY + dy;
+          targets.push({ wx: baseWX + lx, wy: baseWY + ly, lx, ly });
         }
       }
-      if (changed) {
-        syncCountsAndHistory();
-        scheduleRender();
+
+      // Fast path: check if single-tile edit stays purely on the active grid with NO create/split/merge!
+      let changed = false;
+      let structuralChange = false;
+      const prevSnapshot = cloneGridsSnapshot();
+      const prevActiveUid = activeGridUidRef.current;
+
+      let curGrids = gridsListRef.current;
+      let curActiveUid = activeGridUidRef.current;
+      const simpleOps: HistoryEntry[] = [];
+
+      for (const tgt of targets) {
+        const nextTile: PlacedTile | null =
+          !tileProto || tileProto.isSpace
+            ? null
+            : { id: tileProto.id, variant: hashTileVariant(tgt.wx, tgt.wy, tileProto.variants) };
+        const res = applyWorldTileOp(
+          curGrids,
+          curActiveUid,
+          tgt.wx,
+          tgt.wy,
+          nextTile,
+          stateRef.current.tileProtoMap,
+          { autoMergeOnBridge: autoMergeOnBridgeRef.current }
+        );
+        if (!res.changed) continue;
+        changed = true;
+        const prevAct = curGrids.find((g) => g.uid === curActiveUid);
+        const nextAct = res.grids.find((g) => g.uid === res.activeGridUid);
+        const offsetChanged = Boolean(
+          prevAct && nextAct && (prevAct.offsetX !== nextAct.offsetX || prevAct.offsetY !== nextAct.offsetY)
+        );
+        if (
+          res.createdGridUid !== undefined ||
+          res.removedGridUid !== undefined ||
+          (res.splitGridUids && res.splitGridUids.length > 0) ||
+          (res.mergedGridUids && res.mergedGridUids.length > 0) ||
+          res.activeGridUid !== prevActiveUid ||
+          offsetChanged
+        ) {
+          structuralChange = true;
+        } else if (startActive) {
+          const k = tileKey(tgt.lx, tgt.ly);
+          const prevTile = startActive.tiles.get(k);
+          simpleOps.push({ kind: 'tile', key: k, prev: prevTile, next: nextTile ?? undefined });
+        }
+        curGrids = res.grids;
+        curActiveUid = res.activeGridUid;
       }
+
+      if (!changed) return;
+
+      if (structuralChange) {
+        applyGridsState(curGrids, curActiveUid);
+        recordOp({
+          kind: 'grid-snapshot',
+          prevGrids: prevSnapshot,
+          prevActiveUid,
+          nextGrids: cloneGridsSnapshot(),
+          nextActiveUid: curActiveUid,
+        });
+      } else {
+        const updatedActive = curGrids.find((g) => g.uid === curActiveUid);
+        if (updatedActive) {
+          gridsListRef.current = curGrids;
+          tilesRef.current = updatedActive.tiles;
+        }
+        for (const op of simpleOps) recordOp(op);
+      }
+      syncCountsAndHistory();
+      scheduleRender();
     },
-    [recordOp, syncCountsAndHistory, scheduleRender]
+    [flushActiveGridToList, cloneGridsSnapshot, applyGridsState, recordOp, syncCountsAndHistory, scheduleRender]
   );
 
   const autoShapeBasicPipesAround = useCallback(
@@ -2746,6 +2899,8 @@ export default function App() {
           onSelectGrid={handleSelectGrid}
           onAddGrid={handleAddGrid}
           onAutoSplitGrids={handleAutoSplitGrids}
+          autoMergeOnBridge={autoMergeOnBridge}
+          onToggleAutoMergeOnBridge={() => setAutoMergeOnBridge((v) => !v)}
           onUpdateGrid={handleUpdateGrid}
           onDeleteGrid={handleDeleteGrid}
           zIndex={f9Z}

@@ -121,6 +121,7 @@ export interface RenderOptions {
   layers: LayerVisibility;
   otherGrids: SerializedGridData[];
   activeGridOffset: { x: number; y: number };
+  activeGridVisible?: boolean;
   worldVersion: number;
 }
 
@@ -215,8 +216,10 @@ export function renderMapperCanvas(
   const worldToScreenX = (wx: number) => cx + (wx - cam.x) * tilePx;
   const worldToScreenY = (wy: number) => cy - (wy - cam.y) * tilePx;
 
-  // 1. SS14 Space Parallax
-  parallax.draw(ctx, viewW, viewH, cam.x, cam.y, tilePx);
+  // 1. SS14 Space Parallax (locked to WORLD coordinates so switching/creating grids never shifts stars!)
+  const aOffX = opts.activeGridOffset?.x ?? 0;
+  const aOffY = opts.activeGridOffset?.y ?? 0;
+  parallax.draw(ctx, viewW, viewH, cam.x + aOffX, cam.y + aOffY, tilePx);
 
   ctx.imageSmoothingEnabled = false;
 
@@ -341,24 +344,51 @@ export function renderMapperCanvas(
           }
         }
       }
-      // Subtle grid tag at origin of inactive grid
-      const lx = Math.floor(worldToScreenX(gOffX));
-      const ly = Math.floor(worldToScreenY(gOffY)) - 14;
-      ctx.globalAlpha = 0.85;
+      // Subtle dashed bounding box + grid tag for inactive grid
+      let oMinX = Infinity, oMaxX = -Infinity, oMinY = Infinity, oMaxY = -Infinity;
+      for (const k of og.tiles.keys()) {
+        const comma = k.indexOf(',');
+        const tx = Number(k.slice(0, comma));
+        const ty = Number(k.slice(comma + 1));
+        if (tx < oMinX) oMinX = tx;
+        if (tx > oMaxX) oMaxX = tx;
+        if (ty < oMinY) oMinY = ty;
+        if (ty > oMaxY) oMaxY = ty;
+      }
+      const boxMinX = Number.isFinite(oMinX) ? oMinX + gOffX : gOffX;
+      const boxMaxX = Number.isFinite(oMaxX) ? oMaxX + gOffX : gOffX;
+      const boxMinY = Number.isFinite(oMinY) ? oMinY + gOffY : gOffY;
+      const boxMaxY = Number.isFinite(oMaxY) ? oMaxY + gOffY : gOffY;
+      const bx0 = Math.floor(worldToScreenX(boxMinX - 0.5)) + 0.5;
+      const by0 = Math.floor(worldToScreenY(boxMaxY + 0.5)) + 0.5;
+      const bx1 = Math.floor(worldToScreenX(boxMaxX + 0.5)) + 0.5;
+      const by1 = Math.floor(worldToScreenY(boxMinY - 0.5)) + 0.5;
+      ctx.globalAlpha = 0.78;
+      ctx.setLineDash([4, 3]);
+      ctx.strokeStyle = '#52b4e9';
+      ctx.lineWidth = 1.25;
+      ctx.strokeRect(bx0, by0, Math.max(4, bx1 - bx0), Math.max(4, by1 - by0));
+      ctx.setLineDash([]);
+      const lx = Math.floor((bx0 + bx1) / 2);
+      const ly = Math.floor(by0) - 6;
+      ctx.globalAlpha = 0.92;
       ctx.font = '600 10px "JetBrains Mono", monospace';
       const lbl = `#${og.uid} ${og.name}`;
       const lw = ctx.measureText(lbl).width;
-      ctx.fillStyle = 'rgba(20, 22, 32, 0.82)';
-      ctx.fillRect(lx - lw / 2 - 4, ly - 10, lw + 8, 14);
-      ctx.fillStyle = '#a8c2ff';
+      ctx.fillStyle = 'rgba(18, 22, 34, 0.88)';
+      ctx.fillRect(lx - lw / 2 - 4, ly - 11, lw + 8, 14);
+      ctx.strokeStyle = 'rgba(82, 180, 233, 0.55)';
+      ctx.strokeRect(lx - lw / 2 - 4.5, ly - 11.5, lw + 9, 15);
+      ctx.fillStyle = '#a8d6ff';
       ctx.fillText(lbl, lx - lw / 2, ly);
       ctx.restore();
     }
   }
 
   // 2. Render Tiles (visible chunks only!)
+  const showActive = opts.activeGridVisible !== false;
   const drawSize = Math.ceil(tilePx);
-  if (opts.layers.tiles) {
+  if (showActive && opts.layers.tiles) {
     for (let cy = minCY; cy <= maxCY; cy++) {
       for (let cx = minCX; cx <= maxCX; cx++) {
         const bucket = activeSpatial.tilesByChunk.get(packChunk(cx, cy));
@@ -391,6 +421,33 @@ export function renderMapperCanvas(
     }
   }
 
+  // When multiple grids exist, highlight active grid bounds cleanly in green
+  if (showActive && opts.otherGrids && opts.otherGrids.some((g) => g.visible) && tiles.size > 0) {
+    let aMinX = Infinity, aMaxX = -Infinity, aMinY = Infinity, aMaxY = -Infinity;
+    for (const k of tiles.keys()) {
+      const comma = k.indexOf(',');
+      const tx = Number(k.slice(0, comma));
+      const ty = Number(k.slice(comma + 1));
+      if (tx < aMinX) aMinX = tx;
+      if (tx > aMaxX) aMaxX = tx;
+      if (ty < aMinY) aMinY = ty;
+      if (ty > aMaxY) aMaxY = ty;
+    }
+    if (Number.isFinite(aMinX)) {
+      const ax0 = Math.floor(worldToScreenX(aMinX - 0.5)) + 0.5;
+      const ay0 = Math.floor(worldToScreenY(aMaxY + 0.5)) + 0.5;
+      const ax1 = Math.floor(worldToScreenX(aMaxX + 0.5)) + 0.5;
+      const ay1 = Math.floor(worldToScreenY(aMinY - 0.5)) + 0.5;
+      ctx.save();
+      ctx.setLineDash([5, 3]);
+      ctx.strokeStyle = 'rgba(110, 224, 134, 0.72)';
+      ctx.lineWidth = 1.5;
+      ctx.strokeRect(ax0, ay0, Math.max(4, ax1 - ax0), Math.max(4, ay1 - ay0));
+      ctx.setLineDash([]);
+      ctx.restore();
+    }
+  }
+
   // 3. Optional crisp tile grid overlay
   if (opts.showGrid && tilePx >= 10) {
     ctx.strokeStyle = tilePx >= 24 ? 'rgba(130, 145, 190, 0.14)' : 'rgba(130, 145, 190, 0.08)';
@@ -409,9 +466,9 @@ export function renderMapperCanvas(
     ctx.stroke();
   }
 
-  // Subtle origin crosshair at (0, 0) so empty space feels anchored
-  const ox = Math.floor(worldToScreenX(0)) + 0.5;
-  const oy = Math.floor(worldToScreenY(0)) + 0.5;
+  // Subtle world-space origin crosshair at (0, 0) so empty space feels anchored
+  const ox = Math.floor(worldToScreenX(-aOffX)) + 0.5;
+  const oy = Math.floor(worldToScreenY(-aOffY)) + 0.5;
   if (ox >= -20 && ox <= viewW + 20 && oy >= -20 && oy <= viewH + 20) {
     ctx.strokeStyle = 'rgba(168, 139, 94, 0.42)';
     ctx.lineWidth = 1;
@@ -424,7 +481,7 @@ export function renderMapperCanvas(
   }
 
   // 3.5. Render Decals (visible chunks only, skipped below 6px LOD)
-  if (opts.layers.decals && tilePx >= 6 && decals.length > 0) {
+  if (showActive && opts.layers.decals && tilePx >= 6 && decals.length > 0) {
     const visibleDecals: Array<{ dec: PlacedDecal; proto: DecalProto }> = [];
     for (let cy = minCY; cy <= maxCY; cy++) {
       for (let cx = minCX; cx <= maxCX; cx++) {
@@ -469,26 +526,28 @@ export function renderMapperCanvas(
 
   // 4. Filter visible entities from spatial chunks ONLY (100x faster on big stations!)
   const visible: Array<{ ent: PlacedEntity; proto: EntityProto }> = [];
-  for (let cy = minCY; cy <= maxCY; cy++) {
-    for (let cx = minCX; cx <= maxCX; cx++) {
-      const bucket = activeSpatial.entitiesByChunk.get(packChunk(cx, cy));
-      if (!bucket) continue;
-      for (let i = 0; i < bucket.length; i++) {
-        const ent = bucket[i];
-        if (ent.x < minTX - 1 || ent.x > maxTX + 1 || ent.y < minTY - 1 || ent.y > maxTY + 1) continue;
-        const proto = entityProtos.get(ent.protoId);
-        if (!proto) continue;
-        if (!isEntityLayerVisible(proto, opts.layers)) continue;
+  if (showActive) {
+    for (let cy = minCY; cy <= maxCY; cy++) {
+      for (let cx = minCX; cx <= maxCX; cx++) {
+        const bucket = activeSpatial.entitiesByChunk.get(packChunk(cx, cy));
+        if (!bucket) continue;
+        for (let i = 0; i < bucket.length; i++) {
+          const ent = bucket[i];
+          if (ent.x < minTX - 1 || ent.x > maxTX + 1 || ent.y < minTY - 1 || ent.y > maxTY + 1) continue;
+          const proto = entityProtos.get(ent.protoId);
+          if (!proto) continue;
+          if (!isEntityLayerVisible(proto, opts.layers)) continue;
 
-        // SubFloorHide behavior (like SS14: hidden under non-subfloor floor tiles unless T-Ray is ON)
-        if (proto.subFloorHide && !opts.showSubfloor) {
-          const underTile = tiles.get(tileKey(Math.round(ent.x), Math.round(ent.y)));
-          if (underTile) {
-            const tp = tileProtos.get(underTile.id);
-            if (tp && !tp.isSubfloor) continue;
+          // SubFloorHide behavior (like SS14: hidden under non-subfloor floor tiles unless T-Ray is ON)
+          if (proto.subFloorHide && !opts.showSubfloor) {
+            const underTile = tiles.get(tileKey(Math.round(ent.x), Math.round(ent.y)));
+            if (underTile) {
+              const tp = tileProtos.get(underTile.id);
+              if (tp && !tp.isSubfloor) continue;
+            }
           }
+          visible.push({ ent, proto });
         }
-        visible.push({ ent, proto });
       }
     }
   }
@@ -586,7 +645,7 @@ export function renderMapperCanvas(
   }
 
   // 5.5. Live `fixgridatmos` Gas Mixture Overlay (cached by worldVersion!)
-  if (opts.layers.atmosOverlay) {
+  if (showActive && opts.layers.atmosOverlay) {
     if (!cachedAtmosModes || cachedAtmosKey !== opts.worldVersion || cachedAtmosProtoCount !== entityProtos.size) {
       cachedAtmosModes = computeFixGridAtmosModes(tiles, entities, entityProtos, tileProtos);
       cachedAtmosKey = opts.worldVersion;
@@ -610,7 +669,7 @@ export function renderMapperCanvas(
   }
 
   // 5.6. Airtight / Hull Breach Overlay
-  if (opts.layers.airtightOverlay) {
+  if (showActive && opts.layers.airtightOverlay) {
     const isTileAirtight = (tx: number, ty: number): boolean => {
       const ents = entityByTile.get(tileKey(tx, ty));
       if (!ents) return false;

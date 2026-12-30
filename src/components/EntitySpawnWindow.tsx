@@ -385,21 +385,23 @@ export function EntitySpawnWindow({
               aria-label={t.pipeColorAria}
               className="w-6 h-5 p-0 rounded-[2px] bg-[#13141a] border border-[#464966] cursor-pointer shrink-0"
             />
-            {SS14_PIPE_COLORS.map((c) => (
-              <button
-                key={c.hex}
-                type="button"
-                title={c.name}
-                aria-label={c.name}
-                onClick={() => onPipeColorChange(c.hex)}
-                className={`w-4 h-4 rounded-[2px] border transition-transform hover:scale-110 ${
-                  pipeColor.toUpperCase() === c.hex.toUpperCase()
-                    ? 'border-[#fff5ee] ring-1 ring-[#e6b812]'
-                    : 'border-[#3a3d54]'
-                }`}
-                style={{ backgroundColor: c.hex }}
-              />
-            ))}
+            {SS14_PIPE_COLORS.map((c) => {
+              const label = uiLang === 'ru' ? c.name : c.nameEn;
+              const active = pipeColor.slice(0, 7).toUpperCase() === c.hex.toUpperCase();
+              return (
+                <button
+                  key={c.key}
+                  type="button"
+                  title={`${label} (${c.hex})`}
+                  aria-label={`${label} (${c.hex})`}
+                  onClick={() => onPipeColorChange(c.hex)}
+                  className={`w-5 h-5 rounded-[2px] border transition-transform hover:scale-110 ${
+                    active ? 'border-[#fff5ee] ring-1 ring-[#e6b812]' : 'border-[#3a3d54]'
+                  }`}
+                  style={{ backgroundColor: c.hex }}
+                />
+              );
+            })}
           </div>
         </div>
       )}

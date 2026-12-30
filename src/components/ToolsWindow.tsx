@@ -111,6 +111,8 @@ interface ToolsWindowProps {
   onSelectGrid: (uid: number) => void;
   onAddGrid: () => void;
   onAutoSplitGrids: () => void;
+  autoMergeOnBridge: boolean;
+  onToggleAutoMergeOnBridge: () => void;
   onUpdateGrid: (uid: number, patch: Partial<MapGridMeta>) => void;
   onDeleteGrid: (uid: number) => void;
   zIndex: number;
@@ -915,6 +917,19 @@ export function ToolsWindow(props: ToolsWindowProps) {
               </button>
             </div>
 
+            <label
+              className="flex items-center gap-2 px-2 py-1 rounded-[2px] bg-[#161923] border border-[#2f354a] text-[11px] text-[#cfd6ea] cursor-pointer"
+              title={t.autoMergeBridgeTitle}
+            >
+              <input
+                type="checkbox"
+                checked={props.autoMergeOnBridge}
+                onChange={props.onToggleAutoMergeOnBridge}
+                className="accent-[#3e6c45]"
+              />
+              <span>{t.autoMergeBridge}</span>
+            </label>
+
             <div className="flex flex-col gap-1.5">
               {props.grids.map((g) => {
                 const active = g.uid === props.activeGridUid;
@@ -954,10 +969,9 @@ export function ToolsWindow(props: ToolsWindowProps) {
                       </button>
                       <button
                         type="button"
-                        disabled={props.grids.length <= 1}
                         onClick={() => props.onDeleteGrid(g.uid)}
                         title={t.deleteGrid}
-                        className="h-6 w-6 flex items-center justify-center rounded-[2px] text-[#9fa4b8] hover:text-[#ff8080] hover:bg-[#4a2222] disabled:opacity-30 disabled:pointer-events-none"
+                        className="h-6 w-6 flex items-center justify-center rounded-[2px] text-[#9fa4b8] hover:text-[#ff8080] hover:bg-[#4a2222]"
                       >
                         <Trash2 className="w-3.5 h-3.5" aria-hidden="true" />
                       </button>
@@ -1006,6 +1020,11 @@ export function ToolsWindow(props: ToolsWindowProps) {
                           className="w-12 h-5 px-1 rounded-[2px] bg-[#101117] border border-[#32364a] text-[#fff5ee]"
                         />
                       </label>
+                      {active && (
+                        <span className="ml-auto text-[9px] uppercase tracking-wider px-1.5 py-0.5 rounded-[2px] bg-[#2e4d36] text-[#9ee8aa]">
+                          {t.activeGridBadge}
+                        </span>
+                      )}
                     </div>
                   </div>
                 );

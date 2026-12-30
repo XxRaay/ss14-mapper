@@ -7,17 +7,20 @@ export const PIPE_S = 2;
 export const PIPE_E = 4;
 export const PIPE_W = 8;
 
-export const SS14_PIPE_COLORS: Array<{ name: string; hex: string }> = [
-  { name: 'Распределение (синий)', hex: '#4479CC' },
-  { name: 'Отходы (красный)', hex: '#CC3B3B' },
-  { name: 'Чистый воздух (белый)', hex: '#FFFFFF' },
-  { name: 'Смесь (зелёный)', hex: '#3BB559' },
-  { name: 'Кислород (голубой)', hex: '#52B4E9' },
-  { name: 'Плазма (оранжевый)', hex: '#E07B28' },
-  { name: 'Азот (тёмно-синий)', hex: '#334E6D' },
-  { name: 'Жёлтый', hex: '#EFB341' },
-  { name: 'Фиолетовый', hex: '#9D5CD6' },
-  { name: 'Серый', hex: '#A0A5B5' },
+// Exact 1:1 palette from SS14 Resources/Prototypes/Entities/Objects/Tools/spray_painter.yml (SprayPainter.colorPalette)
+export const SS14_PIPE_COLORS: Array<{ key: string; name: string; nameEn: string; hex: string }> = [
+  // Standard atmos pipes
+  { key: 'distro', name: 'Подача / distro', nameEn: 'Distro', hex: '#0055CC' },
+  { key: 'waste', name: 'Отходы / waste', nameEn: 'Waste', hex: '#990000' },
+  { key: 'air', name: 'Воздух / air (cyan)', nameEn: 'Air / Cyan', hex: '#03FCD3' },
+  { key: 'mix', name: 'Смесь / mix (brown)', nameEn: 'Mix / Brown', hex: '#947507' },
+  // SprayPainter colors
+  { key: 'red', name: 'Красный', nameEn: 'Red', hex: '#FF1212' },
+  { key: 'yellow', name: 'Жёлтый', nameEn: 'Yellow', hex: '#B3A234' },
+  { key: 'green', name: 'Зелёный', nameEn: 'Green', hex: '#3AB334' },
+  { key: 'blue', name: 'Синий', nameEn: 'Blue', hex: '#0335FC' },
+  { key: 'white', name: 'Белый', nameEn: 'White', hex: '#FFFFFF' },
+  { key: 'black', name: 'Чёрный', nameEn: 'Black', hex: '#333333' },
 ];
 
 const BASIC_PIPE_BASE_IDS = new Set([
