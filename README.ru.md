@@ -1,11 +1,27 @@
 # SS14 Маппер
 
 [![CI](https://img.shields.io/github/actions/workflow/status/XxRaay/ss14-mapper/ci.yml?branch=main&label=CI)](.github/workflows/ci.yml)
+[![Node.js](https://img.shields.io/badge/Node.js-24%20LTS%20%2822.18%2B%29-339933?logo=node.js&logoColor=white)](https://nodejs.org/)
+[![SS14 Repo](https://img.shields.io/badge/SS14%20Repo-Обязателен-1f6feb)](https://github.com/space-wizards/space-station-14)
+[![.NET](https://img.shields.io/badge/.NET%20SDK-Не%20нужен-6e7681)](#требования)
+[![Platform](https://img.shields.io/badge/ОС-Windows%20%7C%20Linux%20%7C%20macOS-555555)](#требования)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
 > **Язык:** [English](README.md) | Русский
 
 Быстрый **веб-редактор карт для Space Station 14**, который загружает прототипы, RSI-текстуры, декали, палитры, космический параллакс и локализации (`.ftl`) **напрямую из вашей локальной папки SS14** — без копирования ассетов, компиляции клиента и запуска игрового сервера.
+
+---
+
+## Требования
+
+| Что нужно | Зачем | Примечание |
+|---|---|---|
+| ![Node.js](https://img.shields.io/badge/Node.js-24%20LTS%20%2822.18%2B%29-339933?logo=node.js&logoColor=white) | Запуск dev-сервера, сборка и тесты | `npm` ставится вместе с Node.js (в CI используется Node 24) |
+| ![Git](https://img.shields.io/badge/Git-Рекомендуется-F05032?logo=git&logoColor=white) | Клонирование репозитория / SS14 | Необязателен, если скачать ZIP-архив |
+| ![SS14](https://img.shields.io/badge/Space%20Station%2014-Локальный%20репозиторий-1f6feb) | Прототипы, текстуры, декали, `.ftl` | Ванилла или любой форк с папками `Resources/Prototypes`, `Resources/Textures`, `Resources/Locale` |
+| ![Браузер](https://img.shields.io/badge/Браузер-Chrome%20%7C%20Edge%20%7C%20Firefox%20%7C%20Safari-4285F4) | Интерфейс и рендер на Canvas | Любой современный десктопный браузер с Canvas 2D и IndexedDB |
+| ![.NET](https://img.shields.io/badge/.NET%20SDK-Не%20нужен-6e7681) | — | Компилировать и запускать клиент/сервер SS14 не требуется |
 
 ---
 

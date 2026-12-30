@@ -1,11 +1,27 @@
 # SS14 Mapper
 
 [![CI](https://img.shields.io/github/actions/workflow/status/XxRaay/ss14-mapper/ci.yml?branch=main&label=CI)](.github/workflows/ci.yml)
+[![Node.js](https://img.shields.io/badge/Node.js-24%20LTS%20%2822.18%2B%29-339933?logo=node.js&logoColor=white)](https://nodejs.org/)
+[![SS14 Repo](https://img.shields.io/badge/SS14%20Repo-Required-1f6feb)](https://github.com/space-wizards/space-station-14)
+[![.NET](https://img.shields.io/badge/.NET%20SDK-Not%20Required-6e7681)](#requirements)
+[![Platform](https://img.shields.io/badge/OS-Windows%20%7C%20Linux%20%7C%20macOS-555555)](#requirements)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
 > **Language:** English | [Русский](README.ru.md)
 
 A fast, standalone **web-based map editor for Space Station 14** that loads prototypes, RSI textures, decals, color palettes, space parallax, and Fluent (`.ftl`) localizations **directly from your local SS14 repository** — no asset copying, no compiling the game client, no waiting for server launch.
+
+---
+
+## Requirements
+
+| Requirement | Needed for | Notes |
+|---|---|---|
+| ![Node.js](https://img.shields.io/badge/Node.js-24%20LTS%20%2822.18%2B%29-339933?logo=node.js&logoColor=white) | Running dev server, build & tests | `npm` comes bundled with Node.js (CI tests on Node 24) |
+| ![Git](https://img.shields.io/badge/Git-Recommended-F05032?logo=git&logoColor=white) | Cloning this repo / SS14 | Optional if you download a ZIP archive |
+| ![SS14](https://img.shields.io/badge/Space%20Station%2014-Local%20Repo-1f6feb) | Prototypes, textures, decals, `.ftl` | Vanilla or any fork containing `Resources/Prototypes`, `Resources/Textures`, `Resources/Locale` |
+| ![Browser](https://img.shields.io/badge/Browser-Chrome%20%7C%20Edge%20%7C%20Firefox%20%7C%20Safari-4285F4) | Editor UI & Canvas rendering | Any modern desktop browser with Canvas 2D & IndexedDB |
+| ![.NET](https://img.shields.io/badge/.NET%20SDK-Not%20Required-6e7681) | — | No need to compile or launch the SS14 client/server |
 
 ---
 
