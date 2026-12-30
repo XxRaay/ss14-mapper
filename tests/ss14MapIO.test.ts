@@ -320,6 +320,48 @@ entities:
     assert.ok(exp.yaml.includes('parent: 4')); // remapped LockerBase uid!
   });
 
+  it('preserves inline empty !type:ContainerSlot {} entries inside ContainerContainer', () => {
+    const yaml = `
+meta:
+  format: 7
+  category: Map
+maps:
+- 1
+grids:
+- 2
+tilemap:
+  0: Space
+  1: FloorSteel
+entities:
+- proto: ""
+  entities:
+  - uid: 1
+    components:
+    - type: Map
+  - uid: 2
+    components:
+    - type: MetaData
+      name: Grid
+    - type: Transform
+      parent: 1
+    - type: MapGrid
+      chunks: {}
+- proto: SecretStash
+  entities:
+  - uid: 3
+    components:
+    - type: Transform
+      pos: 0.5,0.5
+      parent: 2
+    - type: ContainerContainer
+      containers:
+        stash: !type:ContainerSlot {}
+`;
+    const imp = importSS14MapYaml(yaml, { entityProtos, tileProtos, fixGridAtmos: false });
+    const exp = exportSS14MapYaml(imp.grids, { category: 'Map', fixGridAtmos: false, entityProtos, tileProtos });
+    assert.ok(exp.yaml.includes('stash: !type:ContainerSlot {}'));
+  });
+
   it('exports and imports Map-level Parallax component matching SS14 ParallaxComponent', () => {
     const grid: SerializedGridData = {
       uid: 2,
@@ -424,6 +466,30 @@ entities:
       assert.equal(re.stats.tiles, imp.stats.tiles);
       assert.equal(re.stats.decals, imp.stats.decals);
       assert.equal(re.stats.entities, imp.stats.entities);
+
+      // Every ContainerContainer entry must keep its concrete !type: tag (never untyped abstract BaseContainer `{}`)
+      const expLines = exp.yaml.split(/\r?\n/);
+      let inContainers = false;
+      let contIndent = 0;
+      for (const line of expLines) {
+        const cm = line.match(/^(\s*)containers:\s*$/);
+        if (cm) {
+          inContainers = true;
+          contIndent = cm[1].length + 2;
+          continue;
+        }
+        if (inContainers) {
+          const ind = line.match(/^(\s*)/)?.[1].length ?? 0;
+          if (line.trim() && ind < contIndent) {
+            inContainers = false;
+          } else if (line.trim() && ind === contIndent) {
+            assert.ok(line.includes('!type:'), `Container entry lost !type tag in ${rel}: ${line.trim()}`);
+          }
+        }
+      }
+      if (rel === 'Resources/Maps/box.yml') {
+        assert.ok(exp.yaml.includes('stash: !type:ContainerSlot {}'));
+      }
     });
   }
 });

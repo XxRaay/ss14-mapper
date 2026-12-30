@@ -262,6 +262,14 @@ function preprocessSS14MapYaml(text: string): string {
 
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i];
+    // Preserve inline empty mapping `!type:Tag {}` lines like `stash: !type:ContainerSlot {}`
+    const mEmpty = line.match(/^(\s*)((?:-\s+)?[^:#\n]+:\s*)!type:([\w.+-]+)\s*\{\s*\}\s*$/);
+    if (mEmpty) {
+      const baseIndent = mEmpty[1].length + (mEmpty[2].startsWith('- ') ? 2 : 0);
+      out.push(`${mEmpty[1]}${mEmpty[2]}`);
+      out.push(`${' '.repeat(baseIndent + 2)}__ss14Type: '!type:${mEmpty[3]}'`);
+      continue;
+    }
     // Preserve mapping-value `!type:Tag` lines like `docking46345: !type:WeldJoint`
     const m = line.match(/^(\s*)((?:-\s+)?[^:#\n]+:\s*)!type:([\w.+-]+)\s*$/);
     if (m) {
@@ -315,6 +323,8 @@ function emitYamlLines(val: unknown, indent: number, out: string[]): void {
           const sub = Object.entries(fv).filter(([k]) => k !== '__ss14Type');
           if (sub.length === 0 && !tag) {
             out.push(`${pad}- ${fk}: {}`);
+          } else if (sub.length === 0 && tag) {
+            out.push(`${pad}- ${fk}:${tag} {}`);
           } else {
             out.push(`${pad}- ${fk}:${tag}`);
             emitYamlLines(fv, indent + 4, out);
@@ -362,6 +372,8 @@ function emitYamlKeyVal(key: string, val: unknown, indent: number, out: string[]
     const entries = Object.entries(val).filter(([k]) => k !== '__ss14Type');
     if (entries.length === 0 && !tag) {
       out.push(`${pad}${safeKey}: {}`);
+    } else if (entries.length === 0 && tag) {
+      out.push(`${pad}${safeKey}:${tag} {}`);
     } else {
       out.push(`${pad}${safeKey}:${tag}`);
       emitYamlLines(val, indent + 2, out);
