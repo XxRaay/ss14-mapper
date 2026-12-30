@@ -3,7 +3,7 @@
 [![CI](https://img.shields.io/github/actions/workflow/status/XxRaay/ss14-mapper/ci.yml?branch=main&label=CI)](.github/workflows/ci.yml)
 [![Node.js](https://img.shields.io/badge/Node.js-24%20LTS%20%2822.18%2B%29-339933?logo=node.js&logoColor=white)](https://nodejs.org/)
 [![SS14 Repo](https://img.shields.io/badge/SS14%20Repo-Required-1f6feb)](https://github.com/space-wizards/space-station-14)
-[![Tested Forks](https://img.shields.io/badge/Tested%20Forks-13%20%7C%204101%2F4107%20maps-2ea043)](#tested-forks)
+[![Tested Forks](https://img.shields.io/badge/Tested%20Forks-23%20%7C%206771%2F6778%20maps-2ea043)](#tested-forks)
 [![.NET](https://img.shields.io/badge/.NET%20SDK-Not%20Required-6e7681)](#requirements)
 [![Platform](https://img.shields.io/badge/OS-Windows%20%7C%20Linux%20%7C%20macOS-555555)](#requirements)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
@@ -81,25 +81,35 @@ npm run dev
 
 ## Tested Forks
 
-Bulk compatibility check run locally against **13 popular SS14 repositories** — **4,101 / 4,107 maps** imported cleanly (`99.85%`), with **4,101 / 4,101 lossless round-trips** (export → re-import, `0` mismatches, `0` failures) across **8.1M tiles**, **11.7M entities**, and **2.4M decals** (`emptyBase: 0` on all 13 forks):
+Bulk compatibility check run locally against **23 popular SS14 repositories** — **6,771 / 6,778 maps** imported cleanly (`99.90%`), with **6,766 / 6,766 lossless round-trips** (export → re-import, `0` mismatches, `0` failures; the other 5 are empty maps without `MapGrid`) across **13.9M tiles**, **19.3M entities**, and **5.4M decals** (`emptyBase: 0` on all 23 forks):
 
 | Fork | Repository | Index (`tiles / entities / decals`) | Walls | Maps OK / Total | Round-Trip OK | Formats | Notes |
 |---|---|---|---:|---:|---:|---|---|
 | **WizDen (upstream)** | `space-wizards/space-station-14` | `129 / 9,493 / 750` | 137 | **217 / 217** | 217 | `v7, v6` | `DecalChunk` + `DecalGrid`, `cw1` / `cardinal` smoothing |
 | **Corvax** | `space-syndicate/space-station-14` | `159 / 9,870 / 786` | 138 | **287 / 287** | 287 | `v7, v6` | `DecalChunk` + `DecalGrid`, `cw1` / `cardinal` smoothing |
+| **Harmony** | `ss14-harmony/ss14-harmony` | `131 / 10,006 / 758` | 137 | **264 / 264** | 264 | `v7, v6` | `DecalChunk` + `DecalGrid`, `cw1` / `cardinal` smoothing |
+| **Hullrot** | `Sector-Crescent/Hullrot` | `330 / 17,394 / 898` | 568 | **516 / 516** | 515 | `v6, v7` | 1 empty test map without `MapGrid` |
 | **RMC-14** | `RMC-14/RMC-14` | `2,251 / 23,569 / 1,166` | 1,446 | **428 / 428** | 428 | `v7, v6` | `DecalGrid` + `DecalChunk` |
 | **Impstation** | `impstation/imp-station-14` | `256 / 13,882 / 892` | 229 | **389 / 389** | 389 | `v7, v6` | — |
 | **Backmen** | `Rxup/space-station-14` | `196 / 13,049 / 742` | 208 | **375 / 375** | 375 | `v7` | — |
 | **Delta-V** | `DeltaV-Station/Delta-v` | `318 / 13,519 / 810` | 251 | **360 / 360** | 360 | `v7, v6` | — |
+| **Sunrise** | `makura-games/sunrise-station` | `226 / 15,300 / 1,001` | 247 | **359 / 359** | 359 | `v7, v6, v5` | `DecalChunk` + `DecalGrid`, 1 proto skipped (`!Remove`) |
 | **Starlight** | `ss14Starlight/space-station-14` | `276 / 17,200 / 1,215` | 270 | **356 / 356** | 356 | `v7, v6` | 10 non-map protos skipped (`!Append` / `!Remove` / `!PartialOnly`) |
+| **Orion Station** | `AtaraxiaSpaceFoundation/Orion-Station-14` | `381 / 15,501 / 931` | 268 | **304 / 304** | 304 | `v7, v6` | — |
 | **Goob Station** | `Goob-Station/Goob-Station` | `389 / 15,621 / 735` | 279 | **302 / 302** | 302 | `v7, v6` | — |
+| **White Dream** | `WWhiteDreamProject/wwdpublic` | `342 / 14,078 / 1,014` | 386 | **275 / 275** | 275 | `v6, v7` | — |
 | **Einstein Engines** | `Simple-Station/Einstein-Engines` | `287 / 12,782 / 918` | 364 | **249 / 249** | 249 | `v6, v7` | — |
 | **Funky Station** | `funky-station/funky-station` | `149 / 11,295 / 995` | 219 | **235 / 235** | 235 | `v7, v6` | — |
+| **Cosmatic Drift** | `cosmatic-drift-14/cosmatic-drift` | `129 / 9,910 / 911` | 138 | **220 / 220** | 220 | `v7, v6` | `DecalChunk` + `DecalGrid` |
+| **Estacao Pirata** | `Day-OS/estacao-pirata-14` | `137 / 8,765 / 647` | 165 | **178 / 178** | 176 | `v6, v3, v2` | 2 maps without `MapGrid` |
+| **STALKER 14** | `MORS0960/stalker-14` | `173 / 12,830 / 884` | 267 | **161 / 161** | 161 | `v6` | 1 proto skipped (`books.yml` indentation) |
+| **Nyanotrasen** | `Nyanotrasen/Nyanotrasen` | `98 / 6,059 / 521` | 68 | **105 / 105** | 105 | `v5` | Legacy `v5` 4-byte/tile chunk warnings |
 | **Frontier Station** | `new-frontiers-14/frontier-station-14` | `177 / 15,816 / 722` | 590 | **386 / 387** | 386 | `v7, v6` | 1 broken upstream map (`Test/test_teg.yml`, duplicate YAML key) |
 | **Corvax Frontier** | `Corvax-Frontier/corvax-frontier-14` | `137 / 10,942 / 680` | 317 | **288 / 289** | 288 | `v6, v5` | 1 broken map (`Test/test_teg.yml`), 2 legacy `v5` chunk warnings |
+| **Monolith** | `Monolith-Station/Monolith` | `237 / 18,609 / 918` | 695 | **288 / 289** | 286 | `v6, v7` | 1 broken map (`Test/test_teg.yml`), 2 empty maps without `MapGrid` |
 | **Imperial Space** | `imperial-space/SS14-public` | `209 / 13,840 / 897` | 241 | **229 / 233** | 229 | `v7, v6` | 4 maps in repo contain unresolved git merge conflict markers |
 
-> All 6 skipped maps across 4,107 files are malformed YAML files committed in those upstream repos (unresolved `<<<<<<< HEAD` markers or duplicate `type: Transform` keys), not editor failures.
+> All 7 skipped maps across 6,778 files are malformed YAML files committed in those upstream repos (unresolved `<<<<<<< HEAD` markers or duplicate `type: Transform` keys), not editor failures.
 
 ---
 
