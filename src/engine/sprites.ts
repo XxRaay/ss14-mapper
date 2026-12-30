@@ -66,6 +66,25 @@ class SpriteCacheManager {
     return () => this.onAssetLoadedListeners.delete(fn);
   }
 
+  hasPendingAssets(): boolean {
+    return this.loadingImages.size > 0 || this.loadingMetas.size > 0;
+  }
+
+  async waitForPendingAssets(timeoutMs = 6000): Promise<void> {
+    if (!this.hasPendingAssets()) return;
+    const deadline = Date.now() + timeoutMs;
+    while (this.hasPendingAssets()) {
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) break;
+      const pending = [...this.loadingImages.values(), ...this.loadingMetas.values()];
+      if (pending.length === 0) break;
+      await Promise.race([
+        Promise.allSettled(pending),
+        new Promise<void>((resolve) => setTimeout(resolve, remaining)),
+      ]);
+    }
+  }
+
   private scheduleNotify() {
     if (this.notifyScheduled) return;
     this.notifyScheduled = true;

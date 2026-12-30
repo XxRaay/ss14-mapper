@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   Blocks,
   Bug,
+  Camera,
   Eye,
   FileCode2,
   Grid3x3,
@@ -55,6 +56,7 @@ import { TileSpawnWindow } from './components/TileSpawnWindow.tsx';
 import { DecalSpawnWindow } from './components/DecalSpawnWindow.tsx';
 import { ToolsWindow, type CompApplyMask } from './components/ToolsWindow.tsx';
 import { MapIOModal } from './components/MapIOModal.tsx';
+import { RenderMapModal } from './components/RenderMapModal.tsx';
 import { DeviceLinkModal } from './components/DeviceLinkModal.tsx';
 import { AccessConfiguratorModal } from './components/AccessConfiguratorModal.tsx';
 import { ViewVariablesWindow, type VvTarget } from './components/ViewVariablesWindow.tsx';
@@ -212,6 +214,7 @@ export default function App() {
   });
   const [clearConfirm, setClearConfirm] = useState(false);
   const [mapIOMode, setMapIOMode] = useState<'export' | 'import' | null>(null);
+  const [showRenderModal, setShowRenderModal] = useState(false);
   const [linkSourceUid, setLinkSourceUid] = useState<number | null>(null);
   const linkSourceUidRef = useRef<number | null>(null);
   linkSourceUidRef.current = linkSourceUid;
@@ -2923,6 +2926,17 @@ export default function App() {
           </span>
           <button
             type="button"
+            onClick={() => setShowRenderModal(true)}
+            disabled={counts.tiles === 0 && counts.decals === 0 && counts.entities === 0 && gridsSummary.length === 0}
+            title={t.renderTitle}
+            aria-label={t.renderAria}
+            className="h-7 px-1.5 flex items-center gap-1 rounded-[2px] border border-[#4a5275] bg-[#242a3d] hover:bg-[#323a54] disabled:opacity-35 disabled:pointer-events-none text-[10px] font-mono-ss14 text-[#b8d0ff] transition-colors shrink-0"
+          >
+            <Camera className="w-3.5 h-3.5" aria-hidden="true" />
+            <span className="hidden lg:inline">{t.renderButton}</span>
+          </button>
+          <button
+            type="button"
             onClick={() => setMapIOMode('export')}
             title={t.yamlTitle}
             aria-label={t.yamlAria}
@@ -3241,6 +3255,27 @@ export default function App() {
           tileProtos={tileProtoMap}
           onImportComplete={handleImportMapComplete}
           onClose={() => setMapIOMode(null)}
+        />
+      )}
+
+      {/* High-Resolution Map Image Render Modal */}
+      {index && showRenderModal && (
+        <RenderMapModal
+          uiLang={uiLang}
+          grids={(() => {
+            flushActiveGridToList();
+            return gridsListRef.current;
+          })()}
+          activeGridUid={activeGridUid}
+          initialLayers={layers}
+          initialShowGrid={showGrid}
+          initialShowSubfloor={showSubfloor}
+          parallax={parallaxRef.current}
+          tileProtos={tileProtoMap}
+          decalProtos={decalProtoMap}
+          entityProtos={entityProtoMap}
+          worldVersion={worldVersionRef.current}
+          onClose={() => setShowRenderModal(false)}
         />
       )}
 

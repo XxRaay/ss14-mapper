@@ -164,6 +164,9 @@ export interface RenderOptions {
   worldVersion: number;
   linkSourceUid?: number | null;
   showDeviceLinks?: boolean;
+  exportMode?: boolean;
+  backgroundMode?: 'parallax' | 'transparent' | 'color';
+  backgroundColor?: string;
   autoDecal?: {
     presetId: string;
     color: string;
@@ -265,10 +268,18 @@ export function renderMapperCanvas(
   const worldToScreenX = (wx: number) => cx + (wx - cam.x) * tilePx;
   const worldToScreenY = (wy: number) => cy - (wy - cam.y) * tilePx;
 
-  // 1. SS14 Space Parallax (locked to WORLD coordinates so switching/creating grids never shifts stars!)
+  // 1. Background / SS14 Space Parallax (locked to WORLD coordinates so switching/creating grids never shifts stars!)
   const aOffX = opts.activeGridOffset?.x ?? 0;
   const aOffY = opts.activeGridOffset?.y ?? 0;
-  parallax.draw(ctx, viewW, viewH, cam.x + aOffX, cam.y + aOffY, tilePx);
+  const bgMode = opts.backgroundMode ?? 'parallax';
+  if (bgMode === 'transparent') {
+    ctx.clearRect(0, 0, viewW, viewH);
+  } else if (bgMode === 'color') {
+    ctx.fillStyle = opts.backgroundColor || '#0b0d14';
+    ctx.fillRect(0, 0, viewW, viewH);
+  } else {
+    parallax.draw(ctx, viewW, viewH, cam.x + aOffX, cam.y + aOffY, tilePx);
+  }
 
   ctx.imageSmoothingEnabled = false;
 
@@ -303,7 +314,7 @@ export function renderMapperCanvas(
       const oMaxCY = toChunk(maxTY - gOffY);
 
       ctx.save();
-      ctx.globalAlpha = 0.72;
+      ctx.globalAlpha = opts.exportMode ? 1 : 0.72;
       if (opts.layers.tiles) {
         for (let cy = oMinCY; cy <= oMaxCY; cy++) {
           for (let cx = oMinCX; cx <= oMaxCX; cx++) {
@@ -393,43 +404,45 @@ export function renderMapperCanvas(
           }
         }
       }
-      // Subtle dashed bounding box + grid tag for inactive grid
-      let oMinX = Infinity, oMaxX = -Infinity, oMinY = Infinity, oMaxY = -Infinity;
-      for (const k of og.tiles.keys()) {
-        const comma = k.indexOf(',');
-        const tx = Number(k.slice(0, comma));
-        const ty = Number(k.slice(comma + 1));
-        if (tx < oMinX) oMinX = tx;
-        if (tx > oMaxX) oMaxX = tx;
-        if (ty < oMinY) oMinY = ty;
-        if (ty > oMaxY) oMaxY = ty;
+      if (!opts.exportMode) {
+        // Subtle dashed bounding box + grid tag for inactive grid
+        let oMinX = Infinity, oMaxX = -Infinity, oMinY = Infinity, oMaxY = -Infinity;
+        for (const k of og.tiles.keys()) {
+          const comma = k.indexOf(',');
+          const tx = Number(k.slice(0, comma));
+          const ty = Number(k.slice(comma + 1));
+          if (tx < oMinX) oMinX = tx;
+          if (tx > oMaxX) oMaxX = tx;
+          if (ty < oMinY) oMinY = ty;
+          if (ty > oMaxY) oMaxY = ty;
+        }
+        const boxMinX = Number.isFinite(oMinX) ? oMinX + gOffX : gOffX;
+        const boxMaxX = Number.isFinite(oMaxX) ? oMaxX + gOffX : gOffX;
+        const boxMinY = Number.isFinite(oMinY) ? oMinY + gOffY : gOffY;
+        const boxMaxY = Number.isFinite(oMaxY) ? oMaxY + gOffY : gOffY;
+        const bx0 = Math.floor(worldToScreenX(boxMinX - 0.5)) + 0.5;
+        const by0 = Math.floor(worldToScreenY(boxMaxY + 0.5)) + 0.5;
+        const bx1 = Math.floor(worldToScreenX(boxMaxX + 0.5)) + 0.5;
+        const by1 = Math.floor(worldToScreenY(boxMinY - 0.5)) + 0.5;
+        ctx.globalAlpha = 0.78;
+        ctx.setLineDash([4, 3]);
+        ctx.strokeStyle = '#52b4e9';
+        ctx.lineWidth = 1.25;
+        ctx.strokeRect(bx0, by0, Math.max(4, bx1 - bx0), Math.max(4, by1 - by0));
+        ctx.setLineDash([]);
+        const lx = Math.floor((bx0 + bx1) / 2);
+        const ly = Math.floor(by0) - 6;
+        ctx.globalAlpha = 0.92;
+        ctx.font = '600 10px "JetBrains Mono", monospace';
+        const lbl = `#${og.uid} ${og.name}`;
+        const lw = ctx.measureText(lbl).width;
+        ctx.fillStyle = 'rgba(18, 22, 34, 0.88)';
+        ctx.fillRect(lx - lw / 2 - 4, ly - 11, lw + 8, 14);
+        ctx.strokeStyle = 'rgba(82, 180, 233, 0.55)';
+        ctx.strokeRect(lx - lw / 2 - 4.5, ly - 11.5, lw + 9, 15);
+        ctx.fillStyle = '#a8d6ff';
+        ctx.fillText(lbl, lx - lw / 2, ly);
       }
-      const boxMinX = Number.isFinite(oMinX) ? oMinX + gOffX : gOffX;
-      const boxMaxX = Number.isFinite(oMaxX) ? oMaxX + gOffX : gOffX;
-      const boxMinY = Number.isFinite(oMinY) ? oMinY + gOffY : gOffY;
-      const boxMaxY = Number.isFinite(oMaxY) ? oMaxY + gOffY : gOffY;
-      const bx0 = Math.floor(worldToScreenX(boxMinX - 0.5)) + 0.5;
-      const by0 = Math.floor(worldToScreenY(boxMaxY + 0.5)) + 0.5;
-      const bx1 = Math.floor(worldToScreenX(boxMaxX + 0.5)) + 0.5;
-      const by1 = Math.floor(worldToScreenY(boxMinY - 0.5)) + 0.5;
-      ctx.globalAlpha = 0.78;
-      ctx.setLineDash([4, 3]);
-      ctx.strokeStyle = '#52b4e9';
-      ctx.lineWidth = 1.25;
-      ctx.strokeRect(bx0, by0, Math.max(4, bx1 - bx0), Math.max(4, by1 - by0));
-      ctx.setLineDash([]);
-      const lx = Math.floor((bx0 + bx1) / 2);
-      const ly = Math.floor(by0) - 6;
-      ctx.globalAlpha = 0.92;
-      ctx.font = '600 10px "JetBrains Mono", monospace';
-      const lbl = `#${og.uid} ${og.name}`;
-      const lw = ctx.measureText(lbl).width;
-      ctx.fillStyle = 'rgba(18, 22, 34, 0.88)';
-      ctx.fillRect(lx - lw / 2 - 4, ly - 11, lw + 8, 14);
-      ctx.strokeStyle = 'rgba(82, 180, 233, 0.55)';
-      ctx.strokeRect(lx - lw / 2 - 4.5, ly - 11.5, lw + 9, 15);
-      ctx.fillStyle = '#a8d6ff';
-      ctx.fillText(lbl, lx - lw / 2, ly);
       ctx.restore();
     }
   }
@@ -487,13 +500,15 @@ export function renderMapperCanvas(
       const ay0 = Math.floor(worldToScreenY(aMaxY + 0.5)) + 0.5;
       const ax1 = Math.floor(worldToScreenX(aMaxX + 0.5)) + 0.5;
       const ay1 = Math.floor(worldToScreenY(aMinY - 0.5)) + 0.5;
-      ctx.save();
-      ctx.setLineDash([5, 3]);
-      ctx.strokeStyle = 'rgba(110, 224, 134, 0.72)';
-      ctx.lineWidth = 1.5;
-      ctx.strokeRect(ax0, ay0, Math.max(4, ax1 - ax0), Math.max(4, ay1 - ay0));
-      ctx.setLineDash([]);
-      ctx.restore();
+      if (!opts.exportMode) {
+        ctx.save();
+        ctx.setLineDash([5, 3]);
+        ctx.strokeStyle = 'rgba(110, 224, 134, 0.72)';
+        ctx.lineWidth = 1.5;
+        ctx.strokeRect(ax0, ay0, Math.max(4, ax1 - ax0), Math.max(4, ay1 - ay0));
+        ctx.setLineDash([]);
+        ctx.restore();
+      }
     }
   }
 
@@ -516,17 +531,19 @@ export function renderMapperCanvas(
   }
 
   // Subtle world-space origin crosshair at (0, 0) so empty space feels anchored
-  const ox = Math.floor(worldToScreenX(-aOffX)) + 0.5;
-  const oy = Math.floor(worldToScreenY(-aOffY)) + 0.5;
-  if (ox >= -20 && ox <= viewW + 20 && oy >= -20 && oy <= viewH + 20) {
-    ctx.strokeStyle = 'rgba(168, 139, 94, 0.42)';
-    ctx.lineWidth = 1;
-    ctx.beginPath();
-    ctx.moveTo(ox - 10, oy);
-    ctx.lineTo(ox + 10, oy);
-    ctx.moveTo(ox, oy - 10);
-    ctx.lineTo(ox, oy + 10);
-    ctx.stroke();
+  if (!opts.exportMode) {
+    const ox = Math.floor(worldToScreenX(-aOffX)) + 0.5;
+    const oy = Math.floor(worldToScreenY(-aOffY)) + 0.5;
+    if (ox >= -20 && ox <= viewW + 20 && oy >= -20 && oy <= viewH + 20) {
+      ctx.strokeStyle = 'rgba(168, 139, 94, 0.42)';
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.moveTo(ox - 10, oy);
+      ctx.lineTo(ox + 10, oy);
+      ctx.moveTo(ox, oy - 10);
+      ctx.lineTo(ox, oy + 10);
+      ctx.stroke();
+    }
   }
 
   // 3.4. Pre-compute live auto-decal preview BEFORE Pass 3.5 so replaced decals are cleanly hidden (no double-draw!)
@@ -1067,6 +1084,7 @@ export function renderMapperCanvas(
         energy: number;
         poly: Array<[number, number]>;
       }> = [];
+      const maxLights = opts.exportMode ? 800 : 90;
       const pushEntityLight = (ent: PlacedEntity, offX: number, offY: number) => {
         const ep = entityProtos.get(ent.protoId);
         const pl = ep?.pointLight;
@@ -1086,15 +1104,15 @@ export function renderMapperCanvas(
           energy: Math.max(0.2, Math.min(3, pl.energy)),
           poly: traceLightPoly(lx, ly, rWorld),
         });
-        if (lights.length >= 90) return; // cap worst-case frame time on massive zoomed-out stations
+        if (lights.length >= maxLights) return; // cap worst-case frame time on massive zoomed-out stations
       };
 
-      for (let i = 0; i < activeSpatial.lightEntities.length && lights.length < 90; i++) {
+      for (let i = 0; i < activeSpatial.lightEntities.length && lights.length < maxLights; i++) {
         pushEntityLight(activeSpatial.lightEntities[i], 0, 0);
       }
-      for (let j = 0; j < inactiveCaches.length && lights.length < 90; j++) {
+      for (let j = 0; j < inactiveCaches.length && lights.length < maxLights; j++) {
         const ic = inactiveCaches[j];
-        for (let i = 0; i < ic.cache.lightEntities.length && lights.length < 90; i++) {
+        for (let i = 0; i < ic.cache.lightEntities.length && lights.length < maxLights; i++) {
           pushEntityLight(ic.cache.lightEntities[i], ic.gOffX, ic.gOffY);
         }
       }
