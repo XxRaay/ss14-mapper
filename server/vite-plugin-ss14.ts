@@ -105,145 +105,150 @@ export function ss14VitePlugin(): Plugin {
     repo = check.valid ? new SS14Repository(cfg.ss14Root, cfg.locale, process.cwd()) : null;
   };
 
+  const createMiddleware = () => async (req: any, res: any, next: any) => {
+    const urlObj = new URL(req.url || '/', 'http://localhost');
+    const pathname = urlObj.pathname;
+
+    const sendJson = (status: number, body: unknown, cacheControl = 'no-cache') => {
+      res.statusCode = status;
+      res.setHeader('Content-Type', 'application/json; charset=utf-8');
+      res.setHeader('Cache-Control', cacheControl);
+      res.end(JSON.stringify(body));
+    };
+
+    if (pathname === '/api/config' && req.method === 'GET') {
+      check = validateSS14Root(cfg.ss14Root);
+      sendJson(200, {
+        configured: Boolean(cfg.ss14Root) && check.valid,
+        ss14Root: cfg.ss14Root,
+        locale: cfg.locale,
+        valid: check.valid,
+        error: cfg.ss14Root ? check.error : undefined,
+        availableLocales: check.availableLocales,
+      });
+      return;
+    }
+
+    if (pathname === '/api/validate' && req.method === 'GET') {
+      const p = urlObj.searchParams.get('path') || '';
+      const v = validateSS14Root(p);
+      sendJson(200, v);
+      return;
+    }
+
+    if (pathname === '/api/config' && req.method === 'POST') {
+      try {
+        const body = await readJsonBody(req);
+        const nextRoot = typeof body.ss14Root === 'string' ? body.ss14Root.trim().replace(/^["']|["']$/g, '') : cfg.ss14Root;
+        const nextLocale = typeof body.locale === 'string' && body.locale.trim() ? body.locale.trim() : cfg.locale;
+        const v = validateSS14Root(nextRoot);
+        if (!v.valid) {
+          sendJson(400, { ok: false, error: v.error || 'Invalid path', availableLocales: [] });
+          return;
+        }
+        const resolvedLocale =
+          v.availableLocales.length === 0 || v.availableLocales.includes(nextLocale)
+            ? nextLocale
+            : v.availableLocales.includes('en-US')
+              ? 'en-US'
+              : v.availableLocales[0];
+
+        rebuildRepo({ ss14Root: nextRoot, locale: resolvedLocale });
+        saveLocalConfig(cfg);
+        sendJson(200, {
+          ok: true,
+          configured: true,
+          ss14Root: cfg.ss14Root,
+          locale: cfg.locale,
+          availableLocales: v.availableLocales,
+        });
+      } catch (err: any) {
+        sendJson(400, { ok: false, error: String(err?.message ?? err) });
+      }
+      return;
+    }
+
+    if (pathname === '/api/index') {
+      if (!repo) {
+        sendJson(412, { needsSetup: true, error: check.error || 'SS14 repository path is not configured' });
+        return;
+      }
+      try {
+        const payload = repo.getIndex(false);
+        sendJson(200, payload);
+      } catch (err: any) {
+        sendJson(500, { error: String(err?.message ?? err) });
+      }
+      return;
+    }
+
+    if (pathname === '/api/reload') {
+      if (!repo) {
+        sendJson(412, { needsSetup: true, error: check.error || 'SS14 repository path is not configured' });
+        return;
+      }
+      try {
+        const payload = repo.getIndex(true);
+        sendJson(200, { ok: true, stats: payload.stats, loadMs: payload.loadMs });
+      } catch (err: any) {
+        sendJson(500, { error: String(err?.message ?? err) });
+      }
+      return;
+    }
+
+    if (pathname === '/api/rsi-meta') {
+      if (!repo) {
+        sendJson(412, { needsSetup: true });
+        return;
+      }
+      const rsiPath = urlObj.searchParams.get('path') || '';
+      const meta = repo.getRsiMeta(rsiPath);
+      if (!meta) {
+        sendJson(404, { error: 'meta.json not found', path: rsiPath });
+        return;
+      }
+      sendJson(200, meta, 'public, max-age=3600');
+      return;
+    }
+
+    if (pathname.startsWith('/api/tex/')) {
+      if (!repo) {
+        res.statusCode = 412;
+        res.end('Not configured');
+        return;
+      }
+      const rel = pathname.slice('/api/tex/'.length);
+      const full = repo.resolveTextureFile(rel);
+      if (!full) {
+        res.statusCode = 404;
+        res.end('Not found');
+        return;
+      }
+      const ext = path.extname(full).toLowerCase();
+      const mime =
+        ext === '.png'
+          ? 'image/png'
+          : ext === '.webp'
+            ? 'image/webp'
+            : ext === '.json'
+              ? 'application/json'
+              : 'application/octet-stream';
+      res.setHeader('Content-Type', mime);
+      res.setHeader('Cache-Control', 'public, max-age=86400');
+      fs.createReadStream(full).pipe(res);
+      return;
+    }
+
+    next();
+  };
+
   return {
     name: 'ss14-live-assets',
     configureServer(server) {
-      server.middlewares.use(async (req, res, next) => {
-        const urlObj = new URL(req.url || '/', 'http://localhost');
-        const pathname = urlObj.pathname;
-
-        const sendJson = (status: number, body: unknown, cacheControl = 'no-cache') => {
-          res.statusCode = status;
-          res.setHeader('Content-Type', 'application/json; charset=utf-8');
-          res.setHeader('Cache-Control', cacheControl);
-          res.end(JSON.stringify(body));
-        };
-
-        if (pathname === '/api/config' && req.method === 'GET') {
-          check = validateSS14Root(cfg.ss14Root);
-          sendJson(200, {
-            configured: Boolean(cfg.ss14Root) && check.valid,
-            ss14Root: cfg.ss14Root,
-            locale: cfg.locale,
-            valid: check.valid,
-            error: cfg.ss14Root ? check.error : undefined,
-            availableLocales: check.availableLocales,
-          });
-          return;
-        }
-
-        if (pathname === '/api/validate' && req.method === 'GET') {
-          const p = urlObj.searchParams.get('path') || '';
-          const v = validateSS14Root(p);
-          sendJson(200, v);
-          return;
-        }
-
-        if (pathname === '/api/config' && req.method === 'POST') {
-          try {
-            const body = await readJsonBody(req);
-            const nextRoot = typeof body.ss14Root === 'string' ? body.ss14Root.trim().replace(/^["']|["']$/g, '') : cfg.ss14Root;
-            const nextLocale = typeof body.locale === 'string' && body.locale.trim() ? body.locale.trim() : cfg.locale;
-            const v = validateSS14Root(nextRoot);
-            if (!v.valid) {
-              sendJson(400, { ok: false, error: v.error || 'Invalid path', availableLocales: [] });
-              return;
-            }
-            const resolvedLocale =
-              v.availableLocales.length === 0 || v.availableLocales.includes(nextLocale)
-                ? nextLocale
-                : v.availableLocales.includes('en-US')
-                  ? 'en-US'
-                  : v.availableLocales[0];
-
-            rebuildRepo({ ss14Root: nextRoot, locale: resolvedLocale });
-            saveLocalConfig(cfg);
-            sendJson(200, {
-              ok: true,
-              configured: true,
-              ss14Root: cfg.ss14Root,
-              locale: cfg.locale,
-              availableLocales: v.availableLocales,
-            });
-          } catch (err: any) {
-            sendJson(400, { ok: false, error: String(err?.message ?? err) });
-          }
-          return;
-        }
-
-        if (pathname === '/api/index') {
-          if (!repo) {
-            sendJson(412, { needsSetup: true, error: check.error || 'SS14 repository path is not configured' });
-            return;
-          }
-          try {
-            const payload = repo.getIndex(false);
-            sendJson(200, payload);
-          } catch (err: any) {
-            sendJson(500, { error: String(err?.message ?? err) });
-          }
-          return;
-        }
-
-        if (pathname === '/api/reload') {
-          if (!repo) {
-            sendJson(412, { needsSetup: true, error: check.error || 'SS14 repository path is not configured' });
-            return;
-          }
-          try {
-            const payload = repo.getIndex(true);
-            sendJson(200, { ok: true, stats: payload.stats, loadMs: payload.loadMs });
-          } catch (err: any) {
-            sendJson(500, { error: String(err?.message ?? err) });
-          }
-          return;
-        }
-
-        if (pathname === '/api/rsi-meta') {
-          if (!repo) {
-            sendJson(412, { needsSetup: true });
-            return;
-          }
-          const rsiPath = urlObj.searchParams.get('path') || '';
-          const meta = repo.getRsiMeta(rsiPath);
-          if (!meta) {
-            sendJson(404, { error: 'meta.json not found', path: rsiPath });
-            return;
-          }
-          sendJson(200, meta, 'public, max-age=3600');
-          return;
-        }
-
-        if (pathname.startsWith('/api/tex/')) {
-          if (!repo) {
-            res.statusCode = 412;
-            res.end('Not configured');
-            return;
-          }
-          const rel = pathname.slice('/api/tex/'.length);
-          const full = repo.resolveTextureFile(rel);
-          if (!full) {
-            res.statusCode = 404;
-            res.end('Not found');
-            return;
-          }
-          const ext = path.extname(full).toLowerCase();
-          const mime =
-            ext === '.png'
-              ? 'image/png'
-              : ext === '.webp'
-                ? 'image/webp'
-                : ext === '.json'
-                  ? 'application/json'
-                  : 'application/octet-stream';
-          res.setHeader('Content-Type', mime);
-          res.setHeader('Cache-Control', 'public, max-age=86400');
-          fs.createReadStream(full).pipe(res);
-          return;
-        }
-
-        next();
-      });
+      server.middlewares.use(createMiddleware());
+    },
+    configurePreviewServer(server) {
+      server.middlewares.use(createMiddleware());
     },
   };
 }

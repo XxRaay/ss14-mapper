@@ -33,13 +33,17 @@ import {
   type GridSpatialCache,
 } from './spatial.ts';
 
-// Persistent spatial & atmos caches — invalidated when worldVersion OR entityProtos changes!
+// Persistent spatial & atmos caches — invalidated when worldVersion OR proto Map reference changes!
 let cachedActiveSpatialKey = -1;
-let cachedActiveProtoCount = -1;
+let cachedActiveEntityProtos: Map<string, EntityProto> | null = null;
 let cachedActiveSpatial: GridSpatialCache | null = null;
-const cachedInactiveSpatial = new WeakMap<SerializedGridData, { version: number; protoCount: number; cache: GridSpatialCache }>();
+const cachedInactiveSpatial = new WeakMap<
+  SerializedGridData,
+  { version: number; entityProtos: Map<string, EntityProto>; cache: GridSpatialCache }
+>();
 let cachedAtmosKey = -1;
-let cachedAtmosProtoCount = -1;
+let cachedAtmosEntityProtos: Map<string, EntityProto> | null = null;
+let cachedAtmosTileProtos: Map<string, TileProto> | null = null;
 
 // Cached live auto-decal hover preview (avoids re-running BFS every frame!)
 let cachedAutoPreviewKey = '';
@@ -65,12 +69,12 @@ function getOrBuildActiveSpatial(
   entities: PlacedEntity[],
   entityProtos: Map<string, EntityProto>
 ): GridSpatialCache {
-  if (cachedActiveSpatial && cachedActiveSpatialKey === version && cachedActiveProtoCount === entityProtos.size) {
+  if (cachedActiveSpatial && cachedActiveSpatialKey === version && cachedActiveEntityProtos === entityProtos) {
     return cachedActiveSpatial;
   }
   cachedActiveSpatial = buildGridSpatialCache(tiles, decals, entities, entityProtos);
   cachedActiveSpatialKey = version;
-  cachedActiveProtoCount = entityProtos.size;
+  cachedActiveEntityProtos = entityProtos;
   return cachedActiveSpatial;
 }
 
@@ -80,9 +84,9 @@ function getOrBuildInactiveSpatial(
   entityProtos: Map<string, EntityProto>
 ): GridSpatialCache {
   const hit = cachedInactiveSpatial.get(grid);
-  if (hit && hit.version === version && hit.protoCount === entityProtos.size) return hit.cache;
+  if (hit && hit.version === version && hit.entityProtos === entityProtos) return hit.cache;
   const cache = buildGridSpatialCache(grid.tiles, grid.decals, grid.entities, entityProtos);
-  cachedInactiveSpatial.set(grid, { version, protoCount: entityProtos.size, cache });
+  cachedInactiveSpatial.set(grid, { version, entityProtos, cache });
   return cache;
 }
 
@@ -799,10 +803,16 @@ export function renderMapperCanvas(
 
   // 5.5. Live `fixgridatmos` Gas Mixture Overlay (cached by worldVersion!)
   if (showActive && opts.layers.atmosOverlay) {
-    if (!cachedAtmosModes || cachedAtmosKey !== opts.worldVersion || cachedAtmosProtoCount !== entityProtos.size) {
+    if (
+      !cachedAtmosModes ||
+      cachedAtmosKey !== opts.worldVersion ||
+      cachedAtmosEntityProtos !== entityProtos ||
+      cachedAtmosTileProtos !== tileProtos
+    ) {
       cachedAtmosModes = computeFixGridAtmosModes(tiles, entities, entityProtos, tileProtos);
       cachedAtmosKey = opts.worldVersion;
-      cachedAtmosProtoCount = entityProtos.size;
+      cachedAtmosEntityProtos = entityProtos;
+      cachedAtmosTileProtos = tileProtos;
     }
     ctx.save();
     for (const [k, mode] of cachedAtmosModes.entries()) {

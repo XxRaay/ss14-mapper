@@ -7,7 +7,12 @@ export default defineConfig({
   plugins: [react(), tailwindcss(), ss14VitePlugin()],
   server: {
     port: 5174,
-    host: true,
+    host: '127.0.0.1',
+    strictPort: false,
+  },
+  preview: {
+    port: 5174,
+    host: '127.0.0.1',
     strictPort: false,
   },
 });

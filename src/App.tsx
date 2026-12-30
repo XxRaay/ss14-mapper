@@ -77,20 +77,11 @@ import {
   type AutoWearStyle,
 } from './engine/autoDecal.ts';
 import { DecalIcon, EntityIcon, TileIcon } from './components/SpritePreview.tsx';
-
-type HistoryEntry =
-  | { kind: 'tile'; key: string; prev: PlacedTile | undefined; next: PlacedTile | undefined }
-  | { kind: 'entity-add'; ent: PlacedEntity }
-  | { kind: 'entity-remove'; ent: PlacedEntity }
-  | { kind: 'entity-update'; uid: number; prevProtoId: string; prevRot: number; prevColor?: string; nextProtoId: string; nextRot: number; nextColor?: string }
-  | { kind: 'decal-add'; dec: PlacedDecal }
-  | { kind: 'decal-remove'; dec: PlacedDecal }
-  | { kind: 'decal-update'; uid: number; prev: PlacedDecal; next: PlacedDecal }
-  | { kind: 'grid-snapshot'; prevGrids: SerializedGridData[]; prevActiveUid: number; nextGrids: SerializedGridData[]; nextActiveUid: number }
-  | { kind: 'batch'; ops: HistoryEntry[] };
-
-const FAVS_STORAGE_KEY = 'ss14-mapper-favs-v1';
-const MAP_STORAGE_KEY = 'ss14-mapper-map-v1';
+import { cloneGridsForSnapshot, pushHistoryEntry, type HistoryEntry } from './engine/history.ts';
+import { buildClipboardFromSelection, rotateClipboardData } from './engine/clipboardOps.ts';
+import { loadFavs, saveFavs } from './engine/mapStorage.ts';
+import { useMapAutosave } from './hooks/useMapAutosave.ts';
+import { useMapHistory } from './hooks/useMapHistory.ts';
 
 const DEFAULT_LAYERS: LayerVisibility = {
   tiles: true,
@@ -107,21 +98,6 @@ const DEFAULT_LAYERS: LayerVisibility = {
   ambientDarkness: 0.72,
   atmosOverlay: false,
 };
-
-function loadFavs(): { entities: string[]; tiles: string[]; decals: string[] } {
-  try {
-    const raw = localStorage.getItem(FAVS_STORAGE_KEY);
-    if (!raw) return { entities: [], tiles: [], decals: [] };
-    const parsed = JSON.parse(raw);
-    return {
-      entities: Array.isArray(parsed?.entities) ? parsed.entities.map(String) : [],
-      tiles: Array.isArray(parsed?.tiles) ? parsed.tiles.map(String) : [],
-      decals: Array.isArray(parsed?.decals) ? parsed.decals.map(String) : [],
-    };
-  } catch {
-    return { entities: [], tiles: [], decals: [] };
-  }
-}
 
 function Ss14LogoMark() {
   return (
@@ -182,18 +158,11 @@ export default function App() {
   const [favDecals, setFavDecals] = useState<Set<string>>(() => new Set(loadFavs().decals));
 
   useEffect(() => {
-    try {
-      localStorage.setItem(
-        FAVS_STORAGE_KEY,
-        JSON.stringify({
-          entities: Array.from(favEntities),
-          tiles: Array.from(favTiles),
-          decals: Array.from(favDecals),
-        })
-      );
-    } catch {
-      // ignore storage quota errors
-    }
+    saveFavs({
+      entities: Array.from(favEntities),
+      tiles: Array.from(favTiles),
+      decals: Array.from(favDecals),
+    });
   }, [favEntities, favTiles, favDecals]);
 
   // F9 Mapping Tools state
@@ -232,7 +201,6 @@ export default function App() {
     }
   });
   const [clearConfirm, setClearConfirm] = useState(false);
-  const [savedNotice, setSavedNotice] = useState(false);
   const [mapIOMode, setMapIOMode] = useState<'export' | 'import' | null>(null);
   const [linkSourceUid, setLinkSourceUid] = useState<number | null>(null);
   const linkSourceUidRef = useRef<number | null>(null);
@@ -240,7 +208,7 @@ export default function App() {
   const [linkModalPair, setLinkModalPair] = useState<{ sourceUid: number; sinkUid: number } | null>(null);
   const [linkRev, setLinkRev] = useState(0);
   const mapRestoredRef = useRef(false);
-  const saveTimerRef = useRef<number | null>(null);
+  const restoreStartedRef = useRef(false);
   const worldVersionRef = useRef(1);
 
   // Multi-grid management (starts truly empty with 0 grids, matching SS14 empty map!)
@@ -283,7 +251,6 @@ export default function App() {
   const [cursorCoords, setCursorCoords] = useState<{ x: number; y: number }>({ x: 0, y: 0 });
   const [zoomPercent, setZoomPercent] = useState(150);
   const [counts, setCounts] = useState({ tiles: 0, decals: 0, entities: 0 });
-  const [historySizes, setHistorySizes] = useState({ undo: 0, redo: 0 });
 
   // World state in refs for zero-lag 60fps canvas rendering
   const canvasRef = useRef<HTMLCanvasElement>(null);
@@ -307,9 +274,9 @@ export default function App() {
   const hoveredEntityUidRef = useRef<number | null>(null);
   const hoveredDecalUidRef = useRef<number | null>(null);
 
-  const undoStackRef = useRef<HistoryEntry[]>([]);
-  const redoStackRef = useRef<HistoryEntry[]>([]);
-  const activeStrokeOpsRef = useRef<HistoryEntry[] | null>(null);
+  const applyGridsStateRef = useRef<(restored: SerializedGridData[], targetUid: number) => void>(() => {});
+  const syncCountsAndHistoryRef = useRef<() => void>(() => {});
+  const scheduleRenderRef = useRef<() => void>(() => {});
   const spaceDownRef = useRef(false);
   const keysDownRef = useRef<Set<string>>(new Set());
   const pointerStateRef = useRef<{
@@ -504,43 +471,44 @@ export default function App() {
     }
   }, []);
 
-  const scheduleSaveMap = useCallback(() => {
-    if (!mapRestoredRef.current) return;
-    if (saveTimerRef.current !== null) window.clearTimeout(saveTimerRef.current);
-    const runSave = () => {
-      saveTimerRef.current = null;
-      try {
-        flushActiveGridToList();
-        const payload = {
-          v: 2,
-          activeGridUid: activeGridUidRef.current,
-          grids: gridsListRef.current.map((g) => ({
-            uid: g.uid,
-            name: g.name,
-            offsetX: g.offsetX,
-            offsetY: g.offsetY,
-            isShuttle: g.isShuttle,
-            hasAtmos: g.hasAtmos,
-            visible: g.visible,
-            tiles: Array.from(g.tiles.entries()),
-            decals: g.decals,
-            entities: g.entities,
-          })),
-          nextUid: nextUidRef.current,
-          nextDecalUid: nextDecalUidRef.current,
-        };
-        localStorage.setItem(MAP_STORAGE_KEY, JSON.stringify(payload));
-        setSavedNotice(true);
-      } catch {
-        // ignore quota errors
-      }
-    };
-    saveTimerRef.current = window.setTimeout(() => {
-      const ric = (window as any).requestIdleCallback;
-      if (typeof ric === 'function') ric(runSave, { timeout: 1500 });
-      else runSave();
-    }, 1200);
-  }, [flushActiveGridToList]);
+  const {
+    savedNotice,
+    setSavedNotice,
+    saveError,
+    scheduleSaveMap,
+    restoreSavedMap,
+    clearSavedMap,
+  } = useMapAutosave({
+    gridsListRef,
+    activeGridUidRef,
+    nextUidRef,
+    nextDecalUidRef,
+    flushActiveGridToList,
+    mapRestoredRef,
+  });
+
+  const scheduleRenderStable = useCallback(() => scheduleRenderRef.current(), []);
+  const {
+    undoStackRef,
+    redoStackRef,
+    activeStrokeOpsRef,
+    historySizes,
+    setHistorySizes,
+    recordOp,
+    commitStroke,
+    handleUndo,
+    handleRedo,
+    resetHistory,
+  } = useMapHistory({
+    tilesRef,
+    decalsRef,
+    entitiesRef,
+    indexEntityIntoTile,
+    unindexEntityFromTile,
+    applyGridsStateRef,
+    syncCountsAndHistoryRef,
+    scheduleRender: scheduleRenderStable,
+  });
 
   const syncCountsAndHistory = useCallback(() => {
     worldVersionRef.current += 1;
@@ -552,7 +520,8 @@ export default function App() {
     setHistorySizes({ undo: undoStackRef.current.length, redo: redoStackRef.current.length });
     refreshGridsSummary();
     scheduleSaveMap();
-  }, [refreshGridsSummary, scheduleSaveMap]);
+  }, [refreshGridsSummary, scheduleSaveMap, setHistorySizes, undoStackRef, redoStackRef]);
+  syncCountsAndHistoryRef.current = syncCountsAndHistory;
 
   const scheduleRender = useCallback(() => {
     if (rafRef.current !== null) return;
@@ -633,6 +602,7 @@ export default function App() {
       ctx.restore();
     });
   }, []);
+  scheduleRenderRef.current = scheduleRender;
 
   const handleClearMap = useCallback(() => {
     if (!clearConfirm) {
@@ -658,20 +628,13 @@ export default function App() {
     setActiveGridUid(0);
     activeGridUidRef.current = 0;
     refreshGridsSummary();
-    undoStackRef.current = [];
-    redoStackRef.current = [];
+    resetHistory();
     setSelectionRect(null);
-    setSavedNotice(false);
-    try {
-      localStorage.removeItem(MAP_STORAGE_KEY);
-    } catch {
-      // ignore
-    }
+    clearSavedMap();
     setCounts({ tiles: 0, decals: 0, entities: 0 });
-    setHistorySizes({ undo: 0, redo: 0 });
     worldVersionRef.current += 1;
     scheduleRender();
-  }, [clearConfirm, refreshGridsSummary, scheduleRender]);
+  }, [clearConfirm, refreshGridsSummary, scheduleRender, resetHistory, clearSavedMap]);
 
   const handleSelectGrid = useCallback(
     (uid: number) => {
@@ -712,12 +675,7 @@ export default function App() {
 
   const cloneGridsSnapshot = useCallback((): SerializedGridData[] => {
     flushActiveGridToList();
-    return gridsListRef.current.map((g) => ({
-      ...g,
-      tiles: new Map(g.tiles),
-      decals: g.decals.map((d) => ({ ...d })),
-      entities: g.entities.map((e) => ({ ...e })),
-    }));
+    return cloneGridsForSnapshot(gridsListRef.current);
   }, [flushActiveGridToList]);
 
   const applyGridsState = useCallback(
@@ -771,6 +729,7 @@ export default function App() {
     },
     [rebuildEntitySpatialIndex, refreshGridsSummary]
   );
+  applyGridsStateRef.current = applyGridsState;
 
   const handleAddGrid = useCallback(() => {
     flushActiveGridToList();
@@ -998,57 +957,31 @@ export default function App() {
         // Preselect Steel Floor only if nothing selected yet
         setSelectedTile((prev) => prev ?? payload.tiles.find((t) => t.id === 'FloorSteel') ?? payload.tiles.find((t) => t.id === 'Plating') ?? payload.tiles[0] ?? null);
 
-        // Restore autosaved map once after initial load (supports both v1 single-grid and v2 multi-grid!)
-        if (!mapRestoredRef.current) {
-          mapRestoredRef.current = true;
+        // Restore autosaved map once after initial load (IndexedDB with automatic legacy localStorage migration)
+        if (!restoreStartedRef.current) {
+          restoreStartedRef.current = true;
           try {
-            const raw = localStorage.getItem(MAP_STORAGE_KEY);
-            if (raw) {
-              const saved = JSON.parse(raw);
-              if (saved?.v === 2 && Array.isArray(saved.grids) && saved.grids.length > 0) {
-                const restored: SerializedGridData[] = saved.grids.map((g: any) => ({
-                  uid: Number(g.uid) || 2,
-                  name: typeof g.name === 'string' ? g.name : 'grid',
-                  offsetX: Number(g.offsetX) || 0,
-                  offsetY: Number(g.offsetY) || 0,
-                  isShuttle: Boolean(g.isShuttle),
-                  hasAtmos: g.hasAtmos !== false,
-                  visible: g.visible !== false,
-                  tiles: new Map(Array.isArray(g.tiles) ? g.tiles : []),
-                  decals: Array.isArray(g.decals) ? g.decals : [],
-                  entities: Array.isArray(g.entities) ? g.entities : [],
-                }));
-                gridsListRef.current = restored;
-                const active = restored.find((g) => g.uid === Number(saved.activeGridUid)) ?? restored[0];
-                activeGridUidRef.current = active.uid;
-                setActiveGridUid(active.uid);
-                tilesRef.current = active.tiles;
-                decalsRef.current = active.decals;
-                entitiesRef.current = active.entities;
-                rebuildEntitySpatialIndex();
-                nextUidRef.current = Number(saved.nextUid) || entitiesRef.current.length + 1;
-                nextDecalUidRef.current = Number(saved.nextDecalUid) || decalsRef.current.length + 1;
-                setCounts({ tiles: active.tiles.size, decals: active.decals.length, entities: active.entities.length });
-                refreshGridsSummary();
-                worldVersionRef.current += 1;
-                if (active.tiles.size || active.decals.length || active.entities.length) setSavedNotice(true);
-              } else if (saved?.v === 1 && Array.isArray(saved.tiles)) {
-                tilesRef.current = new Map(saved.tiles);
-                decalsRef.current = Array.isArray(saved.decals) ? saved.decals : [];
-                entitiesRef.current = Array.isArray(saved.entities) ? saved.entities : [];
-                gridsListRef.current[0].tiles = tilesRef.current;
-                gridsListRef.current[0].decals = decalsRef.current;
-                gridsListRef.current[0].entities = entitiesRef.current;
-                rebuildEntitySpatialIndex();
-                nextUidRef.current = Number(saved.nextUid) || entitiesRef.current.length + 1;
-                nextDecalUidRef.current = Number(saved.nextDecalUid) || decalsRef.current.length + 1;
-                setCounts({ tiles: tilesRef.current.size, decals: decalsRef.current.length, entities: entitiesRef.current.length });
-                refreshGridsSummary();
-                if (tilesRef.current.size || decalsRef.current.length || entitiesRef.current.length) setSavedNotice(true);
-              }
+            const restored = await restoreSavedMap();
+            if (restored && restored.grids.length > 0) {
+              gridsListRef.current = restored.grids;
+              const active = restored.grids.find((g) => g.uid === restored.activeGridUid) ?? restored.grids[0];
+              activeGridUidRef.current = active.uid;
+              setActiveGridUid(active.uid);
+              tilesRef.current = active.tiles;
+              decalsRef.current = active.decals;
+              entitiesRef.current = active.entities;
+              rebuildEntitySpatialIndex();
+              nextUidRef.current = restored.nextUid;
+              nextDecalUidRef.current = restored.nextDecalUid;
+              setCounts({ tiles: active.tiles.size, decals: active.decals.length, entities: active.entities.length });
+              refreshGridsSummary();
+              worldVersionRef.current += 1;
+              if (active.tiles.size || active.decals.length || active.entities.length) setSavedNotice(true);
             }
           } catch {
-            // ignore corrupted localStorage
+            // ignore corrupted storage
+          } finally {
+            mapRestoredRef.current = true;
           }
         }
         scheduleRender();
@@ -1178,127 +1111,6 @@ export default function App() {
 
     return hoverRef.current;
   }, []);
-
-  // Mutation helpers with Undo history
-  const recordOp = useCallback((op: HistoryEntry) => {
-    if (activeStrokeOpsRef.current) {
-      activeStrokeOpsRef.current.push(op);
-    } else {
-      undoStackRef.current.push(op);
-      if (undoStackRef.current.length > 200) undoStackRef.current.shift();
-      redoStackRef.current = [];
-    }
-  }, []);
-
-  const commitStroke = useCallback(() => {
-    const ops = activeStrokeOpsRef.current;
-    activeStrokeOpsRef.current = null;
-    if (ops && ops.length > 0) {
-      undoStackRef.current.push(ops.length === 1 ? ops[0] : { kind: 'batch', ops });
-      if (undoStackRef.current.length > 200) undoStackRef.current.shift();
-      redoStackRef.current = [];
-      syncCountsAndHistory();
-    }
-  }, [syncCountsAndHistory]);
-
-  const applySingleOp = useCallback(
-    (op: HistoryEntry, direction: 'undo' | 'redo') => {
-      if (op.kind === 'tile') {
-        const target = direction === 'undo' ? op.prev : op.next;
-        if (target) tilesRef.current.set(op.key, target);
-        else tilesRef.current.delete(op.key);
-      } else if (op.kind === 'entity-add') {
-        if (direction === 'undo') {
-          const idx = entitiesRef.current.findIndex((e) => e.uid === op.ent.uid);
-          if (idx >= 0) {
-            const [rem] = entitiesRef.current.splice(idx, 1);
-            unindexEntityFromTile(rem);
-          }
-        } else {
-          if (!entitiesRef.current.some((e) => e.uid === op.ent.uid)) {
-            entitiesRef.current.push(op.ent);
-            indexEntityIntoTile(op.ent);
-          }
-        }
-      } else if (op.kind === 'entity-remove') {
-        if (direction === 'undo') {
-          if (!entitiesRef.current.some((e) => e.uid === op.ent.uid)) {
-            entitiesRef.current.push(op.ent);
-            indexEntityIntoTile(op.ent);
-          }
-        } else {
-          const idx = entitiesRef.current.findIndex((e) => e.uid === op.ent.uid);
-          if (idx >= 0) {
-            const [rem] = entitiesRef.current.splice(idx, 1);
-            unindexEntityFromTile(rem);
-          }
-        }
-      } else if (op.kind === 'entity-update') {
-        const ent = entitiesRef.current.find((e) => e.uid === op.uid);
-        if (ent) {
-          ent.protoId = direction === 'undo' ? op.prevProtoId : op.nextProtoId;
-          ent.rotation = direction === 'undo' ? op.prevRot : op.nextRot;
-          ent.rawRotRad = undefined;
-          if (direction === 'undo' && op.prevColor !== undefined) ent.color = op.prevColor;
-          else if (direction === 'redo' && op.nextColor !== undefined) ent.color = op.nextColor;
-        }
-      } else if (op.kind === 'decal-update') {
-        const idx = decalsRef.current.findIndex((d) => d.uid === op.uid);
-        if (idx >= 0) {
-          decalsRef.current[idx] = direction === 'undo' ? { ...op.prev } : { ...op.next };
-        }
-      } else if (op.kind === 'decal-add') {
-        if (direction === 'undo') {
-          const idx = decalsRef.current.findIndex((d) => d.uid === op.dec.uid);
-          if (idx >= 0) decalsRef.current.splice(idx, 1);
-        } else if (!decalsRef.current.some((d) => d.uid === op.dec.uid)) {
-          decalsRef.current.push(op.dec);
-        }
-      } else if (op.kind === 'decal-remove') {
-        if (direction === 'undo') {
-          if (!decalsRef.current.some((d) => d.uid === op.dec.uid)) decalsRef.current.push(op.dec);
-        } else {
-          const idx = decalsRef.current.findIndex((d) => d.uid === op.dec.uid);
-          if (idx >= 0) decalsRef.current.splice(idx, 1);
-        }
-      } else if (op.kind === 'grid-snapshot') {
-        const snap = direction === 'undo' ? op.prevGrids : op.nextGrids;
-        const targetUid = direction === 'undo' ? op.prevActiveUid : op.nextActiveUid;
-        const restored = snap.map((g) => ({
-          ...g,
-          tiles: new Map(g.tiles),
-          decals: g.decals.map((d) => ({ ...d })),
-          entities: g.entities.map((e) => ({ ...e })),
-        }));
-        applyGridsState(restored, targetUid);
-      } else if (op.kind === 'batch') {
-        if (direction === 'undo') {
-          for (let i = op.ops.length - 1; i >= 0; i--) applySingleOp(op.ops[i], 'undo');
-        } else {
-          for (let i = 0; i < op.ops.length; i++) applySingleOp(op.ops[i], 'redo');
-        }
-      }
-    },
-    [indexEntityIntoTile, unindexEntityFromTile, applyGridsState]
-  );
-
-  const handleUndo = useCallback(() => {
-    const op = undoStackRef.current.pop();
-    if (!op) return;
-    applySingleOp(op, 'undo');
-    redoStackRef.current.push(op);
-    syncCountsAndHistory();
-    scheduleRender();
-  }, [applySingleOp, syncCountsAndHistory, scheduleRender]);
-
-  const handleRedo = useCallback(() => {
-    const op = redoStackRef.current.pop();
-    if (!op) return;
-    applySingleOp(op, 'redo');
-    undoStackRef.current.push(op);
-    syncCountsAndHistory();
-    scheduleRender();
-  }, [applySingleOp, syncCountsAndHistory, scheduleRender]);
 
   const placeTileAt = useCallback(
     (centerX: number, centerY: number, tileProto: TileProto | null) => {
@@ -1709,44 +1521,7 @@ export default function App() {
   const copySelectionToClipboard = useCallback(() => {
     const sel = selectionRectRef.current;
     if (!sel) return null;
-    const minX = Math.min(sel.x0, sel.x1);
-    const maxX = Math.max(sel.x0, sel.x1);
-    const minY = Math.min(sel.y0, sel.y1);
-    const maxY = Math.max(sel.y0, sel.y1);
-    const cbTiles: ClipboardData['tiles'] = [];
-    for (let y = minY; y <= maxY; y++) {
-      for (let x = minX; x <= maxX; x++) {
-        const t = tilesRef.current.get(tileKey(x, y));
-        if (t) cbTiles.push({ dx: x - minX, dy: y - minY, tile: { ...t } });
-      }
-    }
-    const cbDecals: ClipboardData['decals'] = [];
-    for (const d of decalsRef.current) {
-      if (d.x >= minX - 0.5 && d.x <= maxX + 0.5 && d.y >= minY - 0.5 && d.y <= maxY + 0.5) {
-        cbDecals.push({
-          dx: d.x - minX,
-          dy: d.y - minY,
-          dec: { id: d.id, color: d.color, angle: d.angle, zIndex: d.zIndex, cleanable: d.cleanable },
-        });
-      }
-    }
-    const cbEntities: ClipboardData['entities'] = [];
-    for (const e of entitiesRef.current) {
-      if (e.x >= minX - 0.5 && e.x <= maxX + 0.5 && e.y >= minY - 0.5 && e.y <= maxY + 0.5) {
-        cbEntities.push({
-          dx: e.x - minX,
-          dy: e.y - minY,
-          ent: { protoId: e.protoId, rotation: e.rotation, color: e.color },
-        });
-      }
-    }
-    const data: ClipboardData = {
-      width: maxX - minX + 1,
-      height: maxY - minY + 1,
-      tiles: cbTiles,
-      decals: cbDecals,
-      entities: cbEntities,
-    };
+    const data = buildClipboardFromSelection(sel, tilesRef.current, decalsRef.current, entitiesRef.current);
     setClipboard(data);
     return data;
   }, []);
@@ -1792,13 +1567,12 @@ export default function App() {
     entitiesRef.current = keepEnts;
 
     if (ops.length > 0) {
-      undoStackRef.current.push(ops.length === 1 ? ops[0] : { kind: 'batch', ops });
-      if (undoStackRef.current.length > 200) undoStackRef.current.shift();
+      pushHistoryEntry(undoStackRef.current, ops.length === 1 ? ops[0] : { kind: 'batch', ops });
       redoStackRef.current = [];
       syncCountsAndHistory();
       scheduleRender();
     }
-  }, [unindexEntityFromTile, syncCountsAndHistory, scheduleRender]);
+  }, [unindexEntityFromTile, syncCountsAndHistory, scheduleRender, undoStackRef, redoStackRef]);
 
   const cutSelectionToClipboard = useCallback(() => {
     const data = copySelectionToClipboard();
@@ -1808,29 +1582,7 @@ export default function App() {
   }, [copySelectionToClipboard, deleteSelectionContents]);
 
   const rotateClipboard = useCallback(() => {
-    setClipboard((prev) => {
-      if (!prev) return prev;
-      // Rotate 90° clockwise around bounding box: (dx, dy) -> (dy, W-1-dx)
-      const W = prev.width;
-      return {
-        width: prev.height,
-        height: prev.width,
-        tiles: prev.tiles.map((t) => ({ dx: t.dy, dy: W - 1 - t.dx, tile: { ...t.tile } })),
-        decals: prev.decals.map((d) => ({
-          dx: d.dy,
-          dy: W - 1 - d.dx,
-          dec: { ...d.dec, angle: (d.dec.angle + 90) % 360 },
-        })),
-        entities: prev.entities.map((e) => {
-          const ep = stateRef.current.entityProtoMap.get(e.ent.protoId);
-          return {
-            dx: e.dy,
-            dy: W - 1 - e.dx,
-            ent: { ...e.ent, rotation: ep?.noRot ? 0 : (e.ent.rotation + 1) % 4 },
-          };
-        }),
-      };
-    });
+    setClipboard((prev) => (prev ? rotateClipboardData(prev, stateRef.current.entityProtoMap) : prev));
   }, []);
 
   const pasteClipboardAt = useCallback(
@@ -3047,7 +2799,11 @@ export default function App() {
         <div className="flex items-center gap-2 shrink-0 text-[11px] font-mono-ss14 tabular-nums text-[#b6bcda]">
           <span className="hidden 2xl:inline text-[#8d93b0] whitespace-nowrap">
             {t.statsLine(counts.tiles, counts.decals, counts.entities)}
-            {savedNotice && <span className="ml-2 text-[#7ee08f]" title={t.savedTitle}>● {t.saved}</span>}
+            {saveError ? (
+              <span className="ml-2 text-[#ff7b7b]" title={`${t.saveErrorTitle}: ${saveError}`}>● {t.saveError}</span>
+            ) : (
+              savedNotice && <span className="ml-2 text-[#7ee08f]" title={t.savedTitle}>● {t.saved}</span>
+            )}
           </span>
           <button
             type="button"

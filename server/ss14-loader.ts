@@ -1100,12 +1100,21 @@ export class SS14Repository {
     return payload;
   }
 
+  private isInsideTexturesDir(candidate: string): boolean {
+    const resolvedBase = path.resolve(this.texturesDir);
+    const resolvedTarget = path.resolve(candidate);
+    const base = process.platform === 'win32' ? resolvedBase.toLowerCase() : resolvedBase;
+    const target = process.platform === 'win32' ? resolvedTarget.toLowerCase() : resolvedTarget;
+    return target === base || target.startsWith(base + path.sep);
+  }
+
   getRsiMeta(relPath: string): RsiMeta | null {
     const clean = relPath.replace(/\\/g, '/').replace(/^\/+/, '');
+    if (clean.includes('\0')) return null;
     if (this.rsiMetaCache.has(clean)) return this.rsiMetaCache.get(clean) ?? null;
 
     const fullDir = path.resolve(this.texturesDir, clean);
-    if (!fullDir.startsWith(path.resolve(this.texturesDir))) return null;
+    if (!this.isInsideTexturesDir(fullDir)) return null;
     const metaFile = path.join(fullDir, 'meta.json');
     if (!fs.existsSync(metaFile)) {
       this.rsiMetaCache.set(clean, null);
@@ -1122,10 +1131,16 @@ export class SS14Repository {
   }
 
   resolveTextureFile(relPath: string): string | null {
-    const clean = decodeURIComponent(relPath).replace(/\\/g, '/').replace(/^\/+/, '');
-    const resolvedBase = path.resolve(this.texturesDir);
+    let decoded: string;
+    try {
+      decoded = decodeURIComponent(relPath);
+    } catch {
+      return null;
+    }
+    if (decoded.includes('\0')) return null;
+    const clean = decoded.replace(/\\/g, '/').replace(/^\/+/, '');
     const full = path.resolve(this.texturesDir, clean);
-    if (!full.startsWith(resolvedBase)) return null;
+    if (!this.isInsideTexturesDir(full)) return null;
     if (fs.existsSync(full) && fs.statSync(full).isFile()) return full;
     return null;
   }
