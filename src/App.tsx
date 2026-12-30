@@ -64,6 +64,18 @@ import {
   ensureSinkComponent,
   toggleEntityLink,
 } from './engine/deviceLink.ts';
+import {
+  collectPresetCellSet,
+  computeAutoDecalRegion,
+  computeAutoWearPlacements,
+  computeSmartBrushDelta,
+  computeTrimPlacementsForCells,
+  getAutoTrimPreset,
+  getPresetDecalIds,
+  type AutoTrimBoundary,
+  type AutoTrimMode,
+  type AutoWearStyle,
+} from './engine/autoDecal.ts';
 import { DecalIcon, EntityIcon, TileIcon } from './components/SpritePreview.tsx';
 
 type HistoryEntry =
@@ -195,6 +207,13 @@ export default function App() {
   const [decalNoiseDensity, setDecalNoiseDensity] = useState(35);
   const [decalNoiseSeed, setDecalNoiseSeed] = useState(108);
   const [decalNoiseRotMode, setDecalNoiseRotMode] = useState<'fixed' | 'cardinal' | 'free'>('cardinal');
+  const [autoDecalMode, setAutoDecalMode] = useState<AutoTrimMode>('brush');
+  const [autoDecalPresetId, setAutoDecalPresetId] = useState<string>('warn');
+  const [autoDecalColor, setAutoDecalColor] = useState<string>('#EFB34196');
+  const [autoDecalBoundary, setAutoDecalBoundary] = useState<AutoTrimBoundary>('walls');
+  const [autoDecalWearStyle, setAutoDecalWearStyle] = useState<AutoWearStyle>('dirty');
+  const [autoDecalWearDensity, setAutoDecalWearDensity] = useState<number>(45);
+  const [autoDecalWearSeed, setAutoDecalWearSeed] = useState<number>(777);
   const [selectionRect, setSelectionRect] = useState<{ x0: number; y0: number; x1: number; y1: number } | null>(null);
   const [clipboard, setClipboard] = useState<ClipboardData | null>(null);
   const [copiedComp, setCopiedComp] = useState<CopiedComponentData | null>(null);
@@ -368,6 +387,13 @@ export default function App() {
     decalNoiseDensity,
     decalNoiseSeed,
     decalNoiseRotMode,
+    autoDecalMode,
+    autoDecalPresetId,
+    autoDecalColor,
+    autoDecalBoundary,
+    autoDecalWearStyle,
+    autoDecalWearDensity,
+    autoDecalWearSeed,
     clipboard,
     copiedComp,
     compApplyMask,
@@ -405,6 +431,13 @@ export default function App() {
     decalNoiseDensity,
     decalNoiseSeed,
     decalNoiseRotMode,
+    autoDecalMode,
+    autoDecalPresetId,
+    autoDecalColor,
+    autoDecalBoundary,
+    autoDecalWearStyle,
+    autoDecalWearDensity,
+    autoDecalWearSeed,
     clipboard,
     copiedComp,
     compApplyMask,
@@ -587,6 +620,14 @@ export default function App() {
           })(),
           worldVersion: worldVersionRef.current,
           linkSourceUid: linkSourceUidRef.current,
+          autoDecal: {
+            presetId: s.autoDecalPresetId,
+            color: s.autoDecalColor,
+            boundary: s.autoDecalBoundary,
+            wearStyle: s.autoDecalWearStyle,
+            wearDensity: s.autoDecalWearDensity,
+            wearSeed: s.autoDecalWearSeed,
+          },
         }
       );
       ctx.restore();
@@ -1034,7 +1075,7 @@ export default function App() {
   useEffect(() => {
     selectionRectRef.current = selectionRect;
     scheduleRender();
-  }, [activeTool, selectedEntity, selectedTile, selectedDecal, decalColor, decalUseColor, decalAngle, decalSnap, pipeColor, pipeLayer, rotation, tileBrushSize, showGrid, showSubfloor, selectionRect, clipboard, layers, scheduleRender]);
+  }, [activeTool, selectedEntity, selectedTile, selectedDecal, decalColor, decalUseColor, decalAngle, decalSnap, pipeColor, pipeLayer, rotation, tileBrushSize, showGrid, showSubfloor, selectionRect, clipboard, layers, autoDecalMode, autoDecalPresetId, autoDecalColor, autoDecalBoundary, autoDecalWearStyle, autoDecalWearDensity, autoDecalWearSeed, scheduleRender]);
 
   // Smooth WASD / Arrow panning loop
   useEffect(() => {
@@ -2112,7 +2153,33 @@ export default function App() {
       if (e.button === 2) {
         ps.erasing = true;
         activeStrokeOpsRef.current = [];
-        if (s.activeTool === 'tile' || s.activeTool === 'erase-tile') {
+        if (s.activeTool === 'auto-decal-brush') {
+          const preset = getAutoTrimPreset(s.autoDecalPresetId);
+          const cellSet = collectPresetCellSet(decalsRef.current, preset.id);
+          const ck = tileKey(hover.tileX, hover.tileY);
+          if (cellSet.has(ck)) {
+            cellSet.delete(ck);
+            const { toRemove, toAdd } = computeSmartBrushDelta(
+              decalsRef.current,
+              cellSet,
+              [{ x: hover.tileX, y: hover.tileY }],
+              preset,
+              { color: s.autoDecalColor, decalProtos: s.decalProtoMap }
+            );
+            const remUids = new Set(toRemove.map((d) => d.uid));
+            if (remUids.size > 0) {
+              decalsRef.current = decalsRef.current.filter((d) => !remUids.has(d.uid));
+              for (const d of toRemove) recordOp({ kind: 'decal-remove', dec: d });
+            }
+            for (const p of toAdd) {
+              const dec: PlacedDecal = { uid: nextDecalUidRef.current++, ...p };
+              decalsRef.current.push(dec);
+              recordOp({ kind: 'decal-add', dec });
+            }
+            worldVersionRef.current += 1;
+            scheduleRender();
+          }
+        } else if (s.activeTool === 'tile' || s.activeTool === 'erase-tile') {
           placeTileAt(hover.tileX, hover.tileY, null);
         } else if (s.activeTool === 'decal' || s.activeTool === 'erase-decal') {
           removeTopDecalAt(hover.worldX, hover.worldY);
@@ -2218,9 +2285,113 @@ export default function App() {
           scheduleRender();
           return;
         }
+        if (s.activeTool === 'auto-decal-trim') {
+          if (gridsListRef.current.length === 0) return;
+          const cells = computeAutoDecalRegion(
+            hover.tileX,
+            hover.tileY,
+            s.autoDecalBoundary,
+            tilesRef.current,
+            entityByTileRef.current,
+            s.entityProtoMap,
+            s.tileProtoMap
+          );
+          if (cells.length === 0) return;
+          const preset = getAutoTrimPreset(s.autoDecalPresetId);
+          const ownedIds = getPresetDecalIds(preset.id);
+          const cellKeys = new Set(cells.map((c) => tileKey(c.x, c.y)));
+          const placements = computeTrimPlacementsForCells(cells, preset, {
+            color: s.autoDecalColor,
+            decalProtos: s.decalProtoMap,
+          });
+          activeStrokeOpsRef.current = [];
+          const removed: PlacedDecal[] = [];
+          decalsRef.current = decalsRef.current.filter((d) => {
+            if (ownedIds.has(d.id) && cellKeys.has(tileKey(Math.round(d.x), Math.round(d.y)))) {
+              removed.push(d);
+              return false;
+            }
+            return true;
+          });
+          for (const d of removed) recordOp({ kind: 'decal-remove', dec: d });
+          for (const p of placements) {
+            const dec: PlacedDecal = { uid: nextDecalUidRef.current++, ...p };
+            decalsRef.current.push(dec);
+            recordOp({ kind: 'decal-add', dec });
+          }
+          commitStroke();
+          worldVersionRef.current += 1;
+          scheduleSaveMap();
+          scheduleRender();
+          return;
+        }
+        if (s.activeTool === 'auto-decal-wear') {
+          if (gridsListRef.current.length === 0) return;
+          const cells = computeAutoDecalRegion(
+            hover.tileX,
+            hover.tileY,
+            'walls',
+            tilesRef.current,
+            entityByTileRef.current,
+            s.entityProtoMap,
+            s.tileProtoMap
+          );
+          if (cells.length === 0) return;
+          const placements = computeAutoWearPlacements(
+            cells,
+            entityByTileRef.current,
+            s.entityProtoMap,
+            {
+              style: s.autoDecalWearStyle,
+              density: s.autoDecalWearDensity,
+              seed: s.autoDecalWearSeed,
+              decalProtos: s.decalProtoMap,
+            }
+          );
+          if (placements.length === 0) return;
+          activeStrokeOpsRef.current = [];
+          for (const p of placements) {
+            const dec: PlacedDecal = { uid: nextDecalUidRef.current++, ...p };
+            decalsRef.current.push(dec);
+            recordOp({ kind: 'decal-add', dec });
+          }
+          commitStroke();
+          worldVersionRef.current += 1;
+          scheduleSaveMap();
+          scheduleRender();
+          return;
+        }
         ps.painting = true;
         activeStrokeOpsRef.current = [];
-        if (s.activeTool === 'tile' && s.selectedTile) {
+        if (s.activeTool === 'auto-decal-brush') {
+          if (gridsListRef.current.length > 0) {
+            const preset = getAutoTrimPreset(s.autoDecalPresetId);
+            const cellSet = collectPresetCellSet(decalsRef.current, preset.id);
+            const ck = tileKey(hover.tileX, hover.tileY);
+            if (!cellSet.has(ck)) {
+              cellSet.add(ck);
+              const { toRemove, toAdd } = computeSmartBrushDelta(
+                decalsRef.current,
+                cellSet,
+                [{ x: hover.tileX, y: hover.tileY }],
+                preset,
+                { color: s.autoDecalColor, decalProtos: s.decalProtoMap }
+              );
+              const remUids = new Set(toRemove.map((d) => d.uid));
+              if (remUids.size > 0) {
+                decalsRef.current = decalsRef.current.filter((d) => !remUids.has(d.uid));
+                for (const d of toRemove) recordOp({ kind: 'decal-remove', dec: d });
+              }
+              for (const p of toAdd) {
+                const dec: PlacedDecal = { uid: nextDecalUidRef.current++, ...p };
+                decalsRef.current.push(dec);
+                recordOp({ kind: 'decal-add', dec });
+              }
+              worldVersionRef.current += 1;
+              scheduleRender();
+            }
+          }
+        } else if (s.activeTool === 'tile' && s.selectedTile) {
           placeTileAt(hover.tileX, hover.tileY, s.selectedTile);
         } else if (s.activeTool === 'decal' && s.selectedDecal) {
           placeDecalAt(hover.worldX, hover.worldY, s.selectedDecal);
@@ -2279,7 +2450,32 @@ export default function App() {
       const curKey = `${Math.round(hover.placeX * 4)},${Math.round(hover.placeY * 4)}`;
       if (ps.erasing) {
         if (curKey !== ps.lastTileKey) {
-          if (s.activeTool === 'tile' || s.activeTool === 'erase-tile') {
+          if (s.activeTool === 'auto-decal-brush') {
+            const preset = getAutoTrimPreset(s.autoDecalPresetId);
+            const cellSet = collectPresetCellSet(decalsRef.current, preset.id);
+            const ck = tileKey(hover.tileX, hover.tileY);
+            if (cellSet.has(ck)) {
+              cellSet.delete(ck);
+              const { toRemove, toAdd } = computeSmartBrushDelta(
+                decalsRef.current,
+                cellSet,
+                [{ x: hover.tileX, y: hover.tileY }],
+                preset,
+                { color: s.autoDecalColor, decalProtos: s.decalProtoMap }
+              );
+              const remUids = new Set(toRemove.map((d) => d.uid));
+              if (remUids.size > 0) {
+                decalsRef.current = decalsRef.current.filter((d) => !remUids.has(d.uid));
+                for (const d of toRemove) recordOp({ kind: 'decal-remove', dec: d });
+              }
+              for (const p of toAdd) {
+                const dec: PlacedDecal = { uid: nextDecalUidRef.current++, ...p };
+                decalsRef.current.push(dec);
+                recordOp({ kind: 'decal-add', dec });
+              }
+              worldVersionRef.current += 1;
+            }
+          } else if (s.activeTool === 'tile' || s.activeTool === 'erase-tile') {
             placeTileAt(hover.tileX, hover.tileY, null);
           } else if (s.activeTool === 'decal' || s.activeTool === 'erase-decal') {
             removeTopDecalAt(hover.worldX, hover.worldY);
@@ -2289,7 +2485,34 @@ export default function App() {
           ps.lastTileKey = curKey;
         }
       } else if (ps.painting && curKey !== ps.lastTileKey) {
-        if (s.activeTool === 'tile' && s.selectedTile) {
+        if (s.activeTool === 'auto-decal-brush') {
+          if (gridsListRef.current.length > 0) {
+            const preset = getAutoTrimPreset(s.autoDecalPresetId);
+            const cellSet = collectPresetCellSet(decalsRef.current, preset.id);
+            const ck = tileKey(hover.tileX, hover.tileY);
+            if (!cellSet.has(ck)) {
+              cellSet.add(ck);
+              const { toRemove, toAdd } = computeSmartBrushDelta(
+                decalsRef.current,
+                cellSet,
+                [{ x: hover.tileX, y: hover.tileY }],
+                preset,
+                { color: s.autoDecalColor, decalProtos: s.decalProtoMap }
+              );
+              const remUids = new Set(toRemove.map((d) => d.uid));
+              if (remUids.size > 0) {
+                decalsRef.current = decalsRef.current.filter((d) => !remUids.has(d.uid));
+                for (const d of toRemove) recordOp({ kind: 'decal-remove', dec: d });
+              }
+              for (const p of toAdd) {
+                const dec: PlacedDecal = { uid: nextDecalUidRef.current++, ...p };
+                decalsRef.current.push(dec);
+                recordOp({ kind: 'decal-add', dec });
+              }
+              worldVersionRef.current += 1;
+            }
+          }
+        } else if (s.activeTool === 'tile' && s.selectedTile) {
           placeTileAt(hover.tileX, hover.tileY, s.selectedTile);
         } else if (s.activeTool === 'decal' && s.selectedDecal) {
           placeDecalAt(hover.worldX, hover.worldY, s.selectedDecal);
@@ -3070,6 +3293,20 @@ export default function App() {
           decalProtoMap={decalProtoMap}
           decalColor={decalColor}
           decalUseColor={decalUseColor}
+          autoDecalMode={autoDecalMode}
+          onAutoDecalModeChange={setAutoDecalMode}
+          autoDecalPresetId={autoDecalPresetId}
+          onAutoDecalPresetIdChange={setAutoDecalPresetId}
+          autoDecalColor={autoDecalColor}
+          onAutoDecalColorChange={setAutoDecalColor}
+          autoDecalBoundary={autoDecalBoundary}
+          onAutoDecalBoundaryChange={setAutoDecalBoundary}
+          autoDecalWearStyle={autoDecalWearStyle}
+          onAutoDecalWearStyleChange={setAutoDecalWearStyle}
+          autoDecalWearDensity={autoDecalWearDensity}
+          onAutoDecalWearDensityChange={setAutoDecalWearDensity}
+          autoDecalWearSeed={autoDecalWearSeed}
+          onAutoDecalWearSeedChange={setAutoDecalWearSeed}
           hasSelection={Boolean(selectionRect)}
           selectionCounts={selectionCounts}
           clipboard={clipboard}
@@ -3124,6 +3361,7 @@ export default function App() {
           })()}
           activeGridUid={activeGridUid}
           activeParallaxId={activeParallaxId}
+          linkedPortsFormat={index.linkedPortsFormat}
           entityProtos={entityProtoMap}
           tileProtos={tileProtoMap}
           onImportComplete={handleImportMapComplete}
@@ -3164,14 +3402,14 @@ export default function App() {
             sourcePortProtos={srcPortMap}
             sinkPortProtos={snkPortMap}
             onToggleLink={(srcPort, sinkPort) => {
-              const { source, added } = toggleEntityLink(srcEnt, snkEnt, srcPort, sinkPort);
+              const { source, added } = toggleEntityLink(srcEnt, snkEnt, srcPort, sinkPort, index.linkedPortsFormat);
               commitEntitiesUpdate(source, added ? ensureSinkComponent(snkEnt) : undefined);
             }}
             onClearLinks={() => {
-              commitEntitiesUpdate(clearEntityLinks(srcEnt, snkEnt));
+              commitEntitiesUpdate(clearEntityLinks(srcEnt, snkEnt, index.linkedPortsFormat));
             }}
             onLinkDefaults={(defaults) => {
-              const nextSrc = applyDefaultLinks(srcEnt, snkEnt, defaults);
+              const nextSrc = applyDefaultLinks(srcEnt, snkEnt, defaults, index.linkedPortsFormat);
               commitEntitiesUpdate(nextSrc, defaults.length > 0 ? ensureSinkComponent(snkEnt) : undefined);
             }}
             onClose={() => setLinkModalPair(null)}
@@ -3219,6 +3457,12 @@ export default function App() {
           <span className="text-[#ffd966] font-medium">{t.statusTileNoise}</span>
         ) : activeTool === 'decal-noise' ? (
           <span className="text-[#8dd4ff] font-medium">{t.statusDecalNoise}</span>
+        ) : activeTool === 'auto-decal-brush' ? (
+          <span className="text-[#8df0b4] font-medium">{t.statusAutoDecalBrush}</span>
+        ) : activeTool === 'auto-decal-trim' ? (
+          <span className="text-[#ffd966] font-medium">{t.statusAutoDecalTrim}</span>
+        ) : activeTool === 'auto-decal-wear' ? (
+          <span className="text-[#ffaa70] font-medium">{t.statusAutoDecalWear}</span>
         ) : activeTool === 'select' ? (
           <span className="text-[#ffd966] font-medium">{t.statusSelect}</span>
         ) : activeTool === 'paste' && clipboard ? (

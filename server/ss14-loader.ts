@@ -601,7 +601,7 @@ export class SS14Repository {
       try {
         const cached = JSON.parse(fs.readFileSync(this.cachePath, 'utf-8')) as SS14IndexPayload;
         if (
-          cached.cacheVersion === 9 &&
+          cached.cacheVersion === 10 &&
           cached.ss14Root === this.ss14Root &&
           cached.locale === this.locale &&
           cached.entities?.length > 100 &&
@@ -1041,8 +1041,30 @@ export class SS14Repository {
     const sourcePortsList = Array.from(sourcePortsMap.values()).sort((a, b) => a.id.localeCompare(b.id));
     const sinkPortsList = Array.from(sinkPortsMap.values()).sort((a, b) => a.id.localeCompare(b.id));
 
+    // Detect target repository's DeviceLinkSource.linkedPorts serialization format:
+    // - Legacy ValueTuple HashSet<(..., ...)> -> 'tuple' (`- - Source\n  - Sink`)
+    // - Current upstream struct/record pair -> 'object' (`- source: ...\n  sink: ...`)
+    let linkedPortsFormat: 'tuple' | 'object' = 'object';
+    try {
+      const compPath = path.join(this.ss14Root, 'Content.Shared', 'DeviceLinking', 'DeviceLinkSourceComponent.cs');
+      if (fs.existsSync(compPath)) {
+        const src = fs.readFileSync(compPath, 'utf-8');
+        if (/HashSet\s*<\s*\(/.test(src)) linkedPortsFormat = 'tuple';
+        else linkedPortsFormat = 'object';
+      } else {
+        const boxPath = path.join(this.ss14Root, 'Resources', 'Maps', 'box.yml');
+        if (fs.existsSync(boxPath)) {
+          const sample = fs.readFileSync(boxPath, 'utf-8');
+          if (/linkedPorts:[\s\S]{0,120}-\s*-\s+/.test(sample)) linkedPortsFormat = 'tuple';
+          else if (/linkedPorts:[\s\S]{0,120}-\s+source:\s+/.test(sample)) linkedPortsFormat = 'object';
+        }
+      }
+    } catch {
+      linkedPortsFormat = 'object';
+    }
+
     const payload: SS14IndexPayload = {
-      cacheVersion: 9,
+      cacheVersion: 10,
       ss14Root: this.ss14Root,
       locale: this.locale,
       loadedAt: new Date().toISOString(),
@@ -1065,6 +1087,7 @@ export class SS14Repository {
       parallaxes,
       sourcePorts: sourcePortsList,
       sinkPorts: sinkPortsList,
+      linkedPortsFormat,
     };
 
     this.index = payload;

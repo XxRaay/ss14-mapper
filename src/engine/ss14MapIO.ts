@@ -1,6 +1,7 @@
 import { load as yamlLoad, JSON_SCHEMA } from 'js-yaml';
 import type {
   EntityProto,
+  LinkedPortsFormat,
   PlacedDecal,
   PlacedEntity,
   PlacedTile,
@@ -8,6 +9,7 @@ import type {
   SerializedGridData,
   TileProto,
 } from '../types/ss14.ts';
+import { parsePortLinkPair } from './deviceLink.ts';
 
 export const SS14_CHUNK_SIZE = 16;
 export const SS14_ATMOS_CHUNK_SIZE = 4;
@@ -164,6 +166,7 @@ export interface ExportOptions {
   fixGridAtmos?: boolean;
   includeMapEntity?: boolean;
   parallaxId?: string;
+  linkedPortsFormat?: LinkedPortsFormat;
   entityProtos: Map<string, EntityProto>;
   tileProtos: Map<string, TileProto>;
 }
@@ -172,6 +175,7 @@ export interface ImportResult {
   format: number;
   category: string;
   parallaxId?: string;
+  linkedPortsFormat?: LinkedPortsFormat;
   grids: SerializedGridData[];
   atmosFixed: boolean;
   stats: {
@@ -390,7 +394,11 @@ function emitYamlKeyVal(key: string, val: unknown, indent: number, out: string[]
   }
 }
 
-function remapComponentUids(comp: Record<string, any>, uidRemap: Map<number, number>): Record<string, any> {
+function remapComponentUids(
+  comp: Record<string, any>,
+  uidRemap: Map<number, number>,
+  linkedPortsFormat?: LinkedPortsFormat
+): Record<string, any> {
   const remapOne = (v: unknown) => {
     const n = Number(v);
     return Number.isInteger(n) && uidRemap.has(n) ? uidRemap.get(n)! : v;
@@ -431,7 +439,17 @@ function remapComponentUids(comp: Record<string, any>, uidRemap: Map<number, num
     const linkedPorts: Record<string, any> = {};
     for (const [sinkKey, pairs] of Object.entries(comp.linkedPorts)) {
       const remappedKey = String(remapOne(sinkKey));
-      linkedPorts[remappedKey] = pairs;
+      if (linkedPortsFormat && Array.isArray(pairs)) {
+        const normalizedPairs = pairs
+          .map((pair) => parsePortLinkPair(pair))
+          .filter((p): p is [string, string] => p !== null);
+        linkedPorts[remappedKey] =
+          linkedPortsFormat === 'object'
+            ? normalizedPairs.map(([source, sink]) => ({ source, sink }))
+            : normalizedPairs.map(([source, sink]) => [source, sink]);
+      } else {
+        linkedPorts[remappedKey] = pairs;
+      }
     }
     return { ...comp, linkedPorts };
   }
@@ -882,7 +900,7 @@ export function exportSS14MapYaml(
           if (!comp || !comp.type || comp.type === 'Transform' || comp.type === 'AtmosPipeColor') continue;
           const remapped =
             comp.type === 'DeviceLinkSource' && gEdMap
-              ? remapComponentUids(comp, gEdMap)
+              ? remapComponentUids(comp, gEdMap, options.linkedPortsFormat)
               : remapComponentUids(comp, origUidRemap);
           emitYamlLines([remapped], 4, out);
         }
@@ -1148,6 +1166,7 @@ export function importSS14MapYaml(
       if (e.origUid !== undefined) origToEditorUid.set(e.origUid, e.uid);
     }
   }
+  let detectedLinkedPortsFormat: LinkedPortsFormat | undefined;
   for (const g of gridsByUid.values()) {
     for (const e of g.entities) {
       if (!e.rawComponents) continue;
@@ -1155,6 +1174,18 @@ export function importSS14MapYaml(
         if (comp?.type === 'DeviceLinkSource' && isPlainObj(comp.linkedPorts)) {
           const normalized: Record<string, any> = {};
           for (const [sinkOrigStr, pairs] of Object.entries(comp.linkedPorts)) {
+            if (!detectedLinkedPortsFormat && Array.isArray(pairs)) {
+              for (const pair of pairs) {
+                if (isPlainObj(pair) && typeof pair.source === 'string' && typeof pair.sink === 'string') {
+                  detectedLinkedPortsFormat = 'object';
+                  break;
+                }
+                if (Array.isArray(pair) && pair.length >= 2 && typeof pair[0] === 'string' && typeof pair[1] === 'string') {
+                  detectedLinkedPortsFormat = 'tuple';
+                  break;
+                }
+              }
+            }
             const mapped = origToEditorUid.get(Number(sinkOrigStr));
             if (mapped !== undefined) {
               normalized[String(mapped)] = pairs;
@@ -1184,6 +1215,7 @@ export function importSS14MapYaml(
     format,
     category,
     parallaxId,
+    linkedPortsFormat: detectedLinkedPortsFormat,
     grids,
     atmosFixed,
     stats: {

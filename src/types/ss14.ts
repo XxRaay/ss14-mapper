@@ -150,6 +150,8 @@ export interface ParallaxProto {
   layers: ParallaxConfigLayer[];
 }
 
+export type LinkedPortsFormat = 'tuple' | 'object';
+
 export interface SS14IndexPayload {
   cacheVersion?: number;
   ss14Root: string;
@@ -174,6 +176,7 @@ export interface SS14IndexPayload {
   parallaxes?: ParallaxProto[];
   sourcePorts?: DevicePortProto[];
   sinkPorts?: DevicePortProto[];
+  linkedPortsFormat?: LinkedPortsFormat;
 }
 
 export interface RsiStateMeta {
@@ -262,7 +265,7 @@ export interface CopiedComponentData {
   variant?: number;
 }
 
-export type ToolPanelTab = 'shapes' | 'tile-noise' | 'decal-noise' | 'clipboard' | 'components' | 'layers' | 'grids';
+export type ToolPanelTab = 'shapes' | 'tile-noise' | 'decal-noise' | 'auto-decal' | 'clipboard' | 'components' | 'layers' | 'grids';
 
 export interface MapGridMeta {
   uid: number;
@@ -319,6 +322,9 @@ export type ActiveTool =
   | 'flood-fill'
   | 'tile-noise'
   | 'decal-noise'
+  | 'auto-decal-brush'
+  | 'auto-decal-trim'
+  | 'auto-decal-wear'
   | 'select'
   | 'paste'
   | 'comp-copy'

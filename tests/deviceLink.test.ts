@@ -6,9 +6,11 @@ import {
   clearEntityLinks,
   collectAllLinksForGrid,
   computeDefaultLinkPairs,
+  detectEntityLinkedPortsFormat,
   ensureSinkComponent,
   formatDeviceAddress,
   getEntityLinkedPairs,
+  getRawLinkedPorts,
   toggleEntityLink,
 } from '../src/engine/deviceLink.ts';
 import { exportSS14MapYaml, importSS14MapYaml } from '../src/engine/ss14MapIO.ts';
@@ -145,5 +147,139 @@ describe('DeviceLinking (Net#Link ™)', () => {
     const re = importSS14MapYaml(exp.yaml, { entityProtos: new Map(), tileProtos: new Map() });
     const reLinks = collectAllLinksForGrid(re.grids[0].entities);
     assert.equal(reLinks.length, impLinks.length);
+  });
+
+  it('reads upstream { source, sink } object format without losing existing links on toggle/clear', () => {
+    const src: PlacedEntity = {
+      uid: 180,
+      protoId: 'AirlockBrigGlassLocked',
+      x: 0,
+      y: 0,
+      rotation: 0,
+      rawComponents: [
+        {
+          type: 'DeviceLinkSource',
+          linkedPorts: {
+            182: [{ source: 'DoorStatus', sink: 'Close' }],
+            183: [{ source: 'DoorStatus', sink: 'Close' }],
+          },
+        },
+      ],
+    };
+    const sink1 = makeEnt(1, 'BlastDoor');
+    const sink182 = makeEnt(182, 'AirlockBrigGlassLocked');
+    const sink183 = makeEnt(183, 'AirlockBrigGlassLocked');
+
+    assert.equal(detectEntityLinkedPortsFormat(src), 'object');
+    assert.deepEqual(getRawLinkedPorts(src), {
+      182: [['DoorStatus', 'Close']],
+      183: [['DoorStatus', 'Close']],
+    });
+    assert.equal(collectAllLinksForGrid([src, sink182, sink183]).length, 2);
+
+    // Adding a link to sink 1 must keep 182 and 183 intact AND write in object format
+    const added = toggleEntityLink(src, sink1, 'Pressed', 'Toggle').source;
+    const rawAfterAdd = added.rawComponents?.find((c) => c.type === 'DeviceLinkSource')?.linkedPorts;
+    assert.deepEqual(rawAfterAdd, {
+      1: [{ source: 'Pressed', sink: 'Toggle' }],
+      182: [{ source: 'DoorStatus', sink: 'Close' }],
+      183: [{ source: 'DoorStatus', sink: 'Close' }],
+    });
+
+    // Removing one link keeps the others untouched
+    const removed = toggleEntityLink(added, sink182, 'DoorStatus', 'Close').source;
+    const rawAfterRem = removed.rawComponents?.find((c) => c.type === 'DeviceLinkSource')?.linkedPorts;
+    assert.deepEqual(rawAfterRem, {
+      1: [{ source: 'Pressed', sink: 'Toggle' }],
+      183: [{ source: 'DoorStatus', sink: 'Close' }],
+    });
+
+    // Clearing sink 1 keeps 183 intact
+    const cleared = clearEntityLinks(removed, sink1);
+    assert.deepEqual(getEntityLinkedPairs(cleared, sink183), [['DoorStatus', 'Close']]);
+    assert.deepEqual(getEntityLinkedPairs(cleared, sink1), []);
+  });
+
+  it('round-trips upstream source/sink YAML and respects preferred export format', () => {
+    const yaml = `
+meta:
+  format: 7
+  category: Map
+maps:
+- 1
+grids:
+- 2
+tilemap:
+  0: Space
+  1: FloorSteel
+entities:
+- proto: ""
+  entities:
+  - uid: 1
+    components:
+    - type: Map
+  - uid: 2
+    components:
+    - type: MetaData
+      name: Grid
+    - type: Transform
+      parent: 1
+    - type: MapGrid
+      chunks: {}
+- proto: AirlockBrigGlassLocked
+  entities:
+  - uid: 10
+    components:
+    - type: Transform
+      pos: 0.5,0.5
+      parent: 2
+    - type: DeviceLinkSource
+      linkedPorts:
+        11:
+        - source: DoorStatus
+          sink: Close
+  - uid: 11
+    components:
+    - type: Transform
+      pos: 1.5,0.5
+      parent: 2
+    - type: DeviceLinkSink
+`;
+    const imp = importSS14MapYaml(yaml, { entityProtos: new Map(), tileProtos: new Map() });
+    assert.equal(imp.linkedPortsFormat, 'object');
+    const links = collectAllLinksForGrid(imp.grids[0].entities);
+    assert.equal(links.length, 1);
+    assert.deepEqual(links[0].pairs, [['DoorStatus', 'Close']]);
+
+    // Default export preserves object format
+    const expObj = exportSS14MapYaml(imp.grids, {
+      category: 'Map',
+      fixGridAtmos: false,
+      entityProtos: new Map(),
+      tileProtos: new Map(),
+    });
+    assert.ok(expObj.yaml.includes('- source: DoorStatus\n          sink: Close'), expObj.yaml);
+
+    // Explicit tuple export converts cleanly
+    const expTuple = exportSS14MapYaml(imp.grids, {
+      category: 'Map',
+      fixGridAtmos: false,
+      linkedPortsFormat: 'tuple',
+      entityProtos: new Map(),
+      tileProtos: new Map(),
+    });
+    assert.ok(expTuple.yaml.includes('- - DoorStatus\n          - Close'), expTuple.yaml);
+
+    // Explicit object export converts tuple back to object format
+    const reTuple = importSS14MapYaml(expTuple.yaml, { entityProtos: new Map(), tileProtos: new Map() });
+    assert.equal(reTuple.linkedPortsFormat, 'tuple');
+    const expBackToObj = exportSS14MapYaml(reTuple.grids, {
+      category: 'Map',
+      fixGridAtmos: false,
+      linkedPortsFormat: 'object',
+      entityProtos: new Map(),
+      tileProtos: new Map(),
+    });
+    assert.ok(expBackToObj.yaml.includes('- source: DoorStatus\n          sink: Close'), expBackToObj.yaml);
   });
 });

@@ -14,6 +14,18 @@ import type { Cell, ShapeKind } from './shapes.ts';
 import { getShapeCells } from './shapes.ts';
 import { computeFixGridAtmosModes, FIX_GRID_ATMOS_MIXES } from './ss14MapIO.ts';
 import {
+  collectPresetCellSet,
+  computeAutoDecalRegion,
+  computeAutoWearPlacements,
+  computeSmartBrushDelta,
+  computeTrimPlacementsForCells,
+  getAutoTrimPreset,
+  resolvePresetPieces,
+  type AutoDecalPlacement,
+  type AutoTrimBoundary,
+  type AutoWearStyle,
+} from './autoDecal.ts';
+import {
   buildGridSpatialCache,
   packChunk,
   packCoord,
@@ -28,6 +40,22 @@ let cachedActiveSpatial: GridSpatialCache | null = null;
 const cachedInactiveSpatial = new WeakMap<SerializedGridData, { version: number; protoCount: number; cache: GridSpatialCache }>();
 let cachedAtmosKey = -1;
 let cachedAtmosProtoCount = -1;
+
+// Cached live auto-decal hover preview (avoids re-running BFS every frame!)
+let cachedAutoPreviewKey = '';
+let cachedAutoPreview: {
+  cells: Cell[];
+  placements: AutoDecalPlacement[];
+  hiddenUids: Set<number>;
+  label: string;
+} | null = null;
+
+function formatTrimPieceLabel(id: string, pieces: Record<string, string>): string {
+  for (const [slot, val] of Object.entries(pieces)) {
+    if (val === id) return slot.charAt(0).toUpperCase() + slot.slice(1);
+  }
+  return id;
+}
 let cachedAtmosModes: Map<string, number> | null = null;
 
 function getOrBuildActiveSpatial(
@@ -126,6 +154,14 @@ export interface RenderOptions {
   worldVersion: number;
   linkSourceUid?: number | null;
   showDeviceLinks?: boolean;
+  autoDecal?: {
+    presetId: string;
+    color: string;
+    boundary: AutoTrimBoundary;
+    wearStyle: AutoWearStyle;
+    wearDensity: number;
+    wearSeed: number;
+  };
 }
 
 function isEntityLayerVisible(proto: EntityProto, layers: LayerVisibility): boolean {
@@ -483,8 +519,121 @@ export function renderMapperCanvas(
     ctx.stroke();
   }
 
+  // 3.4. Pre-compute live auto-decal preview BEFORE Pass 3.5 so replaced decals are cleanly hidden (no double-draw!)
+  let autoPreview: {
+    cells: Cell[];
+    placements: AutoDecalPlacement[];
+    hiddenUids: Set<number>;
+    label: string;
+  } | null = null;
+  if (
+    showActive &&
+    hover.inside &&
+    (opts.activeTool === 'auto-decal-brush' ||
+      opts.activeTool === 'auto-decal-trim' ||
+      opts.activeTool === 'auto-decal-wear') &&
+    opts.autoDecal &&
+    !opts.shapeDrag &&
+    !opts.noiseDragRect
+  ) {
+    const ad = opts.autoDecal;
+    if (opts.activeTool === 'auto-decal-brush') {
+      // 3x3 neighborhood is ~0.01ms — always compute fresh so dragging & morphing never shows stale decals!
+      const preset = getAutoTrimPreset(ad.presetId);
+      const cellSet = collectPresetCellSet(decals, preset.id);
+      const alreadyHas = cellSet.has(tileKey(hover.tileX, hover.tileY));
+      if (!alreadyHas) {
+        cellSet.add(tileKey(hover.tileX, hover.tileY));
+        const { toRemove, toAdd } = computeSmartBrushDelta(
+          decals,
+          cellSet,
+          [{ x: hover.tileX, y: hover.tileY }],
+          preset,
+          { color: ad.color, decalProtos }
+        );
+        const resolvedPieces = resolvePresetPieces(preset, decalProtos) as unknown as Record<string, string>;
+        const hoveredPieces = toAdd
+          .filter((p) => p.x === hover.tileX && p.y === hover.tileY)
+          .map((p) => formatTrimPieceLabel(p.id, resolvedPieces));
+        autoPreview = {
+          cells: [{ x: hover.tileX, y: hover.tileY }],
+          placements: toAdd,
+          hiddenUids: new Set(toRemove.map((d) => d.uid)),
+          label: hoveredPieces.length > 0 ? hoveredPieces.join('+') : preset.id,
+        };
+      } else {
+        autoPreview = {
+          cells: [{ x: hover.tileX, y: hover.tileY }],
+          placements: [],
+          hiddenUids: new Set(),
+          label: 'RMB −',
+        };
+      }
+    } else {
+      const lastUid = decals.length > 0 ? decals[decals.length - 1].uid : 0;
+      const pKey = `${opts.activeTool}|${hover.tileX},${hover.tileY}|${opts.worldVersion}|${decals.length}|${lastUid}|${ad.presetId}|${ad.color}|${ad.boundary}|${ad.wearStyle}|${ad.wearDensity}|${ad.wearSeed}`;
+      if (pKey !== cachedAutoPreviewKey || !cachedAutoPreview) {
+        cachedAutoPreviewKey = pKey;
+        if (opts.activeTool === 'auto-decal-trim') {
+          const cells = computeAutoDecalRegion(
+            hover.tileX,
+            hover.tileY,
+            ad.boundary,
+            tiles,
+            entityByTile,
+            entityProtos,
+            tileProtos
+          );
+          const preset = getAutoTrimPreset(ad.presetId);
+          const ownedIds = new Set(Object.values(preset.pieces));
+          const cellKeys = new Set(cells.map((c) => tileKey(c.x, c.y)));
+          const hiddenUids = new Set<number>();
+          for (const d of decals) {
+            if (ownedIds.has(d.id) && cellKeys.has(tileKey(Math.round(d.x), Math.round(d.y)))) {
+              hiddenUids.add(d.uid);
+            }
+          }
+          const placements = computeTrimPlacementsForCells(cells, preset, {
+            color: ad.color,
+            decalProtos,
+          });
+          cachedAutoPreview = {
+            cells,
+            placements,
+            hiddenUids,
+            label: placements.length > 0 ? `+${placements.length}` : '0',
+          };
+        } else {
+          const cells = computeAutoDecalRegion(
+            hover.tileX,
+            hover.tileY,
+            'walls',
+            tiles,
+            entityByTile,
+            entityProtos,
+            tileProtos
+          );
+          const placements = computeAutoWearPlacements(cells, entityByTile, entityProtos, {
+            style: ad.wearStyle,
+            density: ad.wearDensity,
+            seed: ad.wearSeed,
+            decalProtos,
+          });
+          cachedAutoPreview = {
+            cells,
+            placements,
+            hiddenUids: new Set(),
+            label: placements.length > 0 ? `+${placements.length}` : '0',
+          };
+        }
+      }
+      autoPreview = cachedAutoPreview;
+    }
+  }
+
   // 3.5. Render Decals (visible chunks only, skipped below 6px LOD)
   if (showActive && opts.layers.decals && tilePx >= 6 && decals.length > 0) {
+    const hideUids = autoPreview?.hiddenUids;
     const visibleDecals: Array<{ dec: PlacedDecal; proto: DecalProto }> = [];
     for (let cy = minCY; cy <= maxCY; cy++) {
       for (let cx = minCX; cx <= maxCX; cx++) {
@@ -492,6 +641,7 @@ export function renderMapperCanvas(
         if (!bucket) continue;
         for (let i = 0; i < bucket.length; i++) {
           const dec = bucket[i];
+          if (hideUids && hideUids.size > 0 && hideUids.has(dec.uid)) continue;
           if (dec.x < minTX - 1 || dec.x > maxTX + 1 || dec.y < minTY - 1 || dec.y > maxTY + 1) continue;
           const dproto = decalProtos.get(dec.id);
           if (!dproto) continue;
@@ -1148,7 +1298,108 @@ export function renderMapperCanvas(
       ctx.strokeRect(boxL + 0.5, boxT + 0.5, Math.max(1, boxR - boxL), Math.max(1, boxB - boxT));
       ctx.setLineDash([]);
       ctx.restore();
-    } else if ((opts.activeTool === 'shape' || opts.activeTool === 'flood-fill' || opts.activeTool === 'tile-noise' || opts.activeTool === 'decal-noise' || opts.activeTool === 'select') && !opts.shapeDrag && !opts.noiseDragRect) {
+    } else if (
+      (opts.activeTool === 'auto-decal-brush' ||
+        opts.activeTool === 'auto-decal-trim' ||
+        opts.activeTool === 'auto-decal-wear') &&
+      autoPreview &&
+      !opts.shapeDrag &&
+      !opts.noiseDragRect
+    ) {
+      const prev = autoPreview;
+      ctx.save();
+      // 1. Subtle floor zone highlight
+      if (prev.cells.length > 0) {
+        ctx.fillStyle =
+          opts.activeTool === 'auto-decal-brush'
+            ? 'rgba(110, 235, 160, 0.16)'
+            : opts.activeTool === 'auto-decal-trim'
+              ? 'rgba(245, 200, 75, 0.13)'
+              : 'rgba(255, 145, 75, 0.09)';
+        for (const c of prev.cells) {
+          const cx = Math.floor(worldToScreenX(c.x - 0.5));
+          const cy = Math.floor(worldToScreenY(c.y + 0.5));
+          const cw = Math.max(1, Math.floor(worldToScreenX(c.x + 0.5)) - cx);
+          const ch = Math.max(1, Math.floor(worldToScreenY(c.y - 0.5)) - cy);
+          ctx.fillRect(cx, cy, cw, ch);
+        }
+      }
+
+      // 2. Actual translucent decal sprites preview (with old replaced decals already hidden in Pass 3.5!)
+      if (prev.placements.length > 0) {
+        const morphedNeighbors = new Set<string>();
+        for (const p of prev.placements) {
+          const dp = decalProtos.get(p.id);
+          if (!dp) continue;
+          const isCursorCell = p.x === hover.tileX && p.y === hover.tileY;
+          const px = Math.floor(worldToScreenX(p.x - 0.5));
+          const py = Math.floor(worldToScreenY(p.y + 0.5));
+          const pw = Math.max(1, Math.floor(worldToScreenX(p.x + 0.5)) - px);
+          const ph = Math.max(1, Math.floor(worldToScreenY(p.y - 0.5)) - py);
+          if (px + pw < 0 || py + ph < 0 || px > viewW || py > viewH) continue;
+          if (opts.activeTool === 'auto-decal-brush' && !isCursorCell) {
+            morphedNeighbors.add(tileKey(p.x, p.y));
+          }
+          ctx.globalAlpha = opts.activeTool === 'auto-decal-brush' && !isCursorCell ? 0.92 : 0.78;
+          ctx.save();
+          ctx.translate(px + pw / 2, py + ph / 2);
+          drawDecalSprite(ctx, dp, p.color, p.angle, pw);
+          ctx.restore();
+        }
+        ctx.globalAlpha = 1;
+
+        if (morphedNeighbors.size > 0) {
+          ctx.strokeStyle = 'rgba(110, 235, 160, 0.5)';
+          ctx.lineWidth = 1;
+          ctx.setLineDash([2, 2]);
+          for (const mk of morphedNeighbors) {
+            const [mx, my] = mk.split(',').map(Number);
+            const sxm = Math.floor(worldToScreenX(mx - 0.5));
+            const sym = Math.floor(worldToScreenY(my + 0.5));
+            ctx.strokeRect(sxm + 0.5, sym + 0.5, Math.max(1, drawSize - 1), Math.max(1, drawSize - 1));
+          }
+          ctx.setLineDash([]);
+        }
+      }
+
+      // 3. Crisp cursor tile outline + live badge
+      const sx = Math.floor(worldToScreenX(hover.tileX - 0.5));
+      const sy = Math.floor(worldToScreenY(hover.tileY + 0.5));
+      const accent =
+        opts.activeTool === 'auto-decal-brush'
+          ? 'rgba(110, 235, 160, 0.95)'
+          : opts.activeTool === 'auto-decal-trim'
+            ? 'rgba(245, 200, 75, 0.95)'
+            : 'rgba(255, 145, 75, 0.95)';
+      ctx.strokeStyle = accent;
+      ctx.lineWidth = 2;
+      ctx.setLineDash([4, 3]);
+      ctx.strokeRect(sx + 1, sy + 1, Math.max(1, drawSize - 2), Math.max(1, drawSize - 2));
+      ctx.setLineDash([]);
+
+      if (prev.label) {
+        ctx.font = '600 10px "JetBrains Mono", monospace';
+        const tw = ctx.measureText(prev.label).width;
+        const bx = sx + drawSize + 6;
+        const by = sy + 2;
+        ctx.fillStyle = 'rgba(14, 15, 22, 0.88)';
+        ctx.fillRect(bx - 4, by - 1, tw + 8, 15);
+        ctx.strokeStyle = accent;
+        ctx.lineWidth = 1;
+        ctx.strokeRect(bx - 4.5, by - 1.5, tw + 9, 16);
+        ctx.fillStyle = '#fff5ee';
+        ctx.fillText(prev.label, bx, by + 10);
+      }
+      ctx.restore();
+    } else if (
+      (opts.activeTool === 'shape' ||
+        opts.activeTool === 'flood-fill' ||
+        opts.activeTool === 'tile-noise' ||
+        opts.activeTool === 'decal-noise' ||
+        opts.activeTool === 'select') &&
+      !opts.shapeDrag &&
+      !opts.noiseDragRect
+    ) {
       const sx = Math.floor(worldToScreenX(hover.tileX - 0.5));
       const sy = Math.floor(worldToScreenY(hover.tileY + 0.5));
       ctx.strokeStyle = opts.activeTool === 'select' ? 'rgba(230, 184, 18, 0.85)' : 'rgba(130, 180, 255, 0.75)';

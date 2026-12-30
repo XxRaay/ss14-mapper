@@ -20,6 +20,7 @@ import {
   Square,
   Sun,
   Trash2,
+  Wand2,
   Wind,
 } from 'lucide-react';
 import type {
@@ -37,6 +38,14 @@ import type {
   ToolPanelTab,
 } from '../types/ss14.ts';
 import type { ShapeKind } from '../engine/shapes.ts';
+import {
+  AUTO_TRIM_PRESETS,
+  getAutoTrimPreset,
+  isPresetAvailable,
+  type AutoTrimBoundary,
+  type AutoTrimMode,
+  type AutoWearStyle,
+} from '../engine/autoDecal.ts';
 import { FloatingWindow } from './FloatingWindow.tsx';
 import { DecalIcon, EntityIcon, TileIcon } from './SpritePreview.tsx';
 import { getMessages, type UiLang } from '../i18n.ts';
@@ -90,6 +99,21 @@ interface ToolsWindowProps {
   decalProtoMap: Map<string, DecalProto>;
   decalColor: string;
   decalUseColor: boolean;
+  // Auto-decaling
+  autoDecalMode: AutoTrimMode;
+  onAutoDecalModeChange: (m: AutoTrimMode) => void;
+  autoDecalPresetId: string;
+  onAutoDecalPresetIdChange: (id: string) => void;
+  autoDecalColor: string;
+  onAutoDecalColorChange: (c: string) => void;
+  autoDecalBoundary: AutoTrimBoundary;
+  onAutoDecalBoundaryChange: (b: AutoTrimBoundary) => void;
+  autoDecalWearStyle: AutoWearStyle;
+  onAutoDecalWearStyleChange: (s: AutoWearStyle) => void;
+  autoDecalWearDensity: number;
+  onAutoDecalWearDensityChange: (v: number) => void;
+  autoDecalWearSeed: number;
+  onAutoDecalWearSeedChange: (v: number) => void;
   // Clipboard
   hasSelection: boolean;
   selectionCounts: { w: number; h: number; tiles: number; decals: number; entities: number } | null;
@@ -127,6 +151,7 @@ const TAB_IDS: ToolPanelTab[] = [
   'shapes',
   'tile-noise',
   'decal-noise',
+  'auto-decal',
   'clipboard',
   'components',
   'layers',
@@ -552,6 +577,201 @@ export function ToolsWindow(props: ToolsWindowProps) {
             </div>
           </>
         )}
+
+        {/* === AUTO-DECAL === */}
+        {props.activeTab === 'auto-decal' && (() => {
+          const activePreset = getAutoTrimPreset(props.autoDecalPresetId);
+          const presetOk = isPresetAvailable(activePreset, props.decalProtoMap);
+          const sampleCorner = props.decalProtoMap.get(activePreset.pieces.cornerNe);
+          const sampleLine = props.decalProtoMap.get(activePreset.pieces.lineN);
+          const sampleColor = activePreset.tintable ? props.autoDecalColor : '#FFFFFFFF';
+          const modeTool: ActiveTool =
+            props.autoDecalMode === 'brush'
+              ? 'auto-decal-brush'
+              : props.autoDecalMode === 'trim'
+                ? 'auto-decal-trim'
+                : 'auto-decal-wear';
+          const isActive = props.activeTool === modeTool;
+
+          return (
+            <>
+              <div className="grid grid-cols-3 gap-1">
+                {(['brush', 'trim', 'wear'] as const).map((m) => (
+                  <button
+                    key={m}
+                    type="button"
+                    onClick={() => {
+                      props.onAutoDecalModeChange(m);
+                      props.onSetTool(
+                        m === 'brush' ? 'auto-decal-brush' : m === 'trim' ? 'auto-decal-trim' : 'auto-decal-wear'
+                      );
+                    }}
+                    className={`h-7 px-1.5 text-[11px] font-medium rounded-[2px] border transition-colors ${
+                      props.autoDecalMode === m
+                        ? 'bg-[#464966] border-[#a88b5e] text-[#fff5ee]'
+                        : 'bg-[#20222e] hover:bg-[#2c2f40] border-[#34384e] text-[#a6acc4]'
+                    }`}
+                  >
+                    {t.autoDecalModes[m]}
+                  </button>
+                ))}
+              </div>
+
+              {(props.autoDecalMode === 'brush' || props.autoDecalMode === 'trim') && (
+                <>
+                  <div className="flex flex-col gap-1">
+                    <span className="text-[11px] text-[#9fa4b8]">{t.autoDecalPreset}</span>
+                    <div className="flex items-center gap-1.5">
+                      <select
+                        value={props.autoDecalPresetId}
+                        onChange={(e) => {
+                          const id = e.target.value;
+                          props.onAutoDecalPresetIdChange(id);
+                          const nextP = getAutoTrimPreset(id);
+                          if (nextP.tintable) props.onAutoDecalColorChange(nextP.defaultColor);
+                        }}
+                        aria-label={t.autoDecalPreset}
+                        className="flex-1 min-w-0 h-7 px-2 text-[11px] rounded-[2px] bg-[#13141a] border border-[#3a3d54] text-[#fff5ee] focus:outline-none focus:border-[#a88b5e]"
+                      >
+                        {AUTO_TRIM_PRESETS.map((p) => (
+                          <option key={p.id} value={p.id}>
+                            {props.uiLang === 'ru' ? p.labelRu : p.labelEn}
+                          </option>
+                        ))}
+                      </select>
+                      <div className="flex items-center gap-1 p-0.5 rounded-[2px] bg-[#14151a] border border-[#2f3347] shrink-0">
+                        {sampleCorner && <DecalIcon decal={sampleCorner} color={sampleColor} size={22} />}
+                        {sampleLine && <DecalIcon decal={sampleLine} color={sampleColor} size={22} />}
+                      </div>
+                    </div>
+                  </div>
+
+                  {activePreset.tintable && (
+                    <div className="flex items-center gap-2 text-[11px]">
+                      <span className="text-[#9fa4b8]">{t.autoDecalColor}</span>
+                      <input
+                        type="color"
+                        value={props.autoDecalColor.slice(0, 7)}
+                        onChange={(e) =>
+                          props.onAutoDecalColorChange(`${e.target.value.toUpperCase()}${props.autoDecalColor.slice(7) || 'FF'}`)
+                        }
+                        className="h-6 w-8 rounded-[2px] bg-transparent border border-[#3a3d54] cursor-pointer"
+                      />
+                      <span className="font-mono-ss14 text-[10px] text-[#c8cee6]">{props.autoDecalColor}</span>
+                    </div>
+                  )}
+
+                  {!presetOk && (
+                    <div className="p-1.5 text-[10px] text-[#ffd18a] bg-[#362814] border border-[#755320] rounded-[2px]">
+                      {t.autoDecalPresetMissing}
+                    </div>
+                  )}
+
+                  {props.autoDecalMode === 'trim' && (
+                    <div className="flex items-center justify-between gap-1 text-[11px]">
+                      <span className="text-[#9fa4b8]">{t.autoDecalBoundaryLabel}</span>
+                      <div className="flex gap-1">
+                        {(['walls', 'room'] as const).map((b) => (
+                          <button
+                            key={b}
+                            type="button"
+                            onClick={() => props.onAutoDecalBoundaryChange(b)}
+                            className={`px-2 py-0.5 text-[10px] rounded-[2px] border ${
+                              props.autoDecalBoundary === b
+                                ? 'bg-[#464966] border-[#a88b5e] text-[#fff5ee]'
+                                : 'bg-[#20222e] border-[#34384e] text-[#a6acc4]'
+                            }`}
+                          >
+                            {b === 'walls' ? t.autoDecalBoundaryWalls : t.autoDecalBoundaryRoom}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+                </>
+              )}
+
+              {props.autoDecalMode === 'wear' && (
+                <>
+                  <div className="flex items-center justify-between gap-1 text-[11px]">
+                    <span className="text-[#9fa4b8]">{t.autoDecalWearStyle}</span>
+                    <div className="flex gap-1">
+                      {(['dirty', 'rust', 'burnt', 'mixed'] as const).map((st) => (
+                        <button
+                          key={st}
+                          type="button"
+                          onClick={() => props.onAutoDecalWearStyleChange(st)}
+                          className={`px-1.5 py-0.5 text-[10px] rounded-[2px] border ${
+                            props.autoDecalWearStyle === st
+                              ? 'bg-[#464966] border-[#a88b5e] text-[#fff5ee]'
+                              : 'bg-[#20222e] border-[#34384e] text-[#a6acc4]'
+                          }`}
+                        >
+                          {t.autoDecalWearStyles[st]}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                  <div className="flex items-center justify-between gap-2 text-[11px]">
+                    <span className="text-[#9fa4b8]">
+                      {t.density} <span className="font-mono-ss14 text-[#fff5ee]">{props.autoDecalWearDensity}%</span>
+                    </span>
+                    <input
+                      type="range"
+                      min={10}
+                      max={100}
+                      value={props.autoDecalWearDensity}
+                      onChange={(e) => props.onAutoDecalWearDensityChange(Number(e.target.value))}
+                      className="flex-1 h-1.5 accent-[#a88b5e]"
+                    />
+                  </div>
+                  <div className="flex items-center gap-1.5 text-[11px]">
+                    <span className="text-[#9fa4b8]">{t.seed}</span>
+                    <input
+                      type="number"
+                      value={props.autoDecalWearSeed}
+                      onChange={(e) => props.onAutoDecalWearSeedChange(Number(e.target.value) || 0)}
+                      className="flex-1 h-6 px-1.5 font-mono-ss14 rounded-[2px] bg-[#13141a] border border-[#3a3d54] text-[#fff5ee]"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => props.onAutoDecalWearSeedChange(Math.floor(Math.random() * 99999))}
+                      title={t.randomSeedTitle}
+                      className="h-6 px-2 rounded-[2px] bg-[#2a2d3d] hover:bg-[#3a3e54] border border-[#434763] text-[#d8dbe8]"
+                    >
+                      <Dices className="w-3.5 h-3.5" aria-hidden="true" />
+                    </button>
+                  </div>
+                </>
+              )}
+
+              <button
+                type="button"
+                onClick={() => props.onSetTool(modeTool)}
+                className={`h-8 px-2.5 flex items-center justify-center gap-1.5 text-[11px] font-medium rounded-[2px] border ${
+                  isActive
+                    ? 'bg-[#3e6c45] border-[#5a9c64] text-[#fff5ee]'
+                    : 'bg-[#262938] hover:bg-[#363a50] border-[#3c4059] text-[#d8dbe8]'
+                }`}
+              >
+                <Wand2 className="w-3.5 h-3.5" aria-hidden="true" />
+                {props.autoDecalMode === 'brush'
+                  ? t.autoDecalActivateBrush
+                  : props.autoDecalMode === 'trim'
+                    ? t.autoDecalActivateTrim
+                    : t.autoDecalActivateWear}
+              </button>
+
+              <p className="text-[10px] text-[#8d93b0] leading-snug">
+                {props.autoDecalMode === 'brush'
+                  ? t.autoDecalBrushHint
+                  : props.autoDecalMode === 'trim'
+                    ? t.autoDecalTrimHint
+                    : t.autoDecalWearHint}
+              </p>
+            </>
+          );
+        })()}
 
         {/* === CLIPBOARD === */}
         {props.activeTab === 'clipboard' && (

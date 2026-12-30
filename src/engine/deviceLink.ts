@@ -1,9 +1,67 @@
-import type { DevicePortProto, PlacedEntity } from '../types/ss14.ts';
+import type { DevicePortProto, LinkedPortsFormat, PlacedEntity } from '../types/ss14.ts';
 
 export type PortLinkPair = [string, string]; // [sourcePortId, sinkPortId]
 
 /**
+ * Parse a single port link pair from either SS14 YAML format:
+ * - Current upstream object format: `{ source: "DoorStatus", sink: "Close" }`
+ * - Legacy tuple/array format: `["DoorStatus", "Close"]`
+ */
+export function parsePortLinkPair(raw: unknown): PortLinkPair | null {
+  if (Array.isArray(raw) && raw.length >= 2 && typeof raw[0] === 'string' && typeof raw[1] === 'string') {
+    return [raw[0], raw[1]];
+  }
+  if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+    const obj = raw as Record<string, unknown>;
+    if (typeof obj.source === 'string' && typeof obj.sink === 'string') {
+      return [obj.source, obj.sink];
+    }
+  }
+  return null;
+}
+
+/**
+ * Detect whether an entity's `DeviceLinkSource.linkedPorts` uses `'object'` (`{ source, sink }`)
+ * or `'tuple'` (`[source, sink]`) entries, or `null` if it has no parsable links yet.
+ */
+export function detectEntityLinkedPortsFormat(ent: PlacedEntity): LinkedPortsFormat | null {
+  const comp = ent.rawComponents?.find((c) => c?.type === 'DeviceLinkSource');
+  const raw = comp?.linkedPorts;
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  for (const pairs of Object.values(raw)) {
+    if (!Array.isArray(pairs)) continue;
+    for (const pair of pairs) {
+      if (pair && typeof pair === 'object' && !Array.isArray(pair)) {
+        const obj = pair as Record<string, unknown>;
+        if (typeof obj.source === 'string' && typeof obj.sink === 'string') return 'object';
+      }
+      if (Array.isArray(pair) && pair.length >= 2 && typeof pair[0] === 'string' && typeof pair[1] === 'string') {
+        return 'tuple';
+      }
+    }
+  }
+  return null;
+}
+
+/**
+ * Serialize a normalized `linkedPorts` map into the requested SS14 YAML representation.
+ */
+export function serializeLinkedPortsMap(
+  map: Record<string, PortLinkPair[]>,
+  format: LinkedPortsFormat
+): Record<string, Array<{ source: string; sink: string } | PortLinkPair>> {
+  const out: Record<string, Array<{ source: string; sink: string } | PortLinkPair>> = {};
+  for (const [sinkUidStr, pairs] of Object.entries(map)) {
+    if (pairs.length === 0) continue;
+    out[sinkUidStr] =
+      format === 'object' ? pairs.map(([source, sink]) => ({ source, sink })) : pairs.map(([s, k]) => [s, k]);
+  }
+  return out;
+}
+
+/**
  * Extract the DeviceLinkSource.linkedPorts map from an entity's rawComponents.
+ * Supports both `{ source, sink }` object entries and `[source, sink]` tuple entries.
  * Keys are target sink entity UIDs (as decimal strings).
  */
 export function getRawLinkedPorts(ent: PlacedEntity): Record<string, PortLinkPair[]> {
@@ -15,9 +73,8 @@ export function getRawLinkedPorts(ent: PlacedEntity): Record<string, PortLinkPai
     if (!Array.isArray(pairs)) continue;
     const valid: PortLinkPair[] = [];
     for (const pair of pairs) {
-      if (Array.isArray(pair) && pair.length >= 2 && typeof pair[0] === 'string' && typeof pair[1] === 'string') {
-        valid.push([pair[0], pair[1]]);
-      }
+      const parsed = parsePortLinkPair(pair);
+      if (parsed) valid.push(parsed);
     }
     if (valid.length > 0) out[sinkUidStr] = valid;
   }
@@ -34,16 +91,22 @@ export function getEntityLinkedPairs(sourceEnt: PlacedEntity, sinkEnt: PlacedEnt
 
 /**
  * Immutably write updated `linkedPorts` into an entity's `rawComponents`.
+ * Preserves the entity's existing format (object vs tuple) or falls back to `preferredFormat` / `'object'`.
  * Removes `DeviceLinkSource` override when `linkedPorts` becomes empty (only if created solely for links).
  */
-function withLinkedPorts(ent: PlacedEntity, nextMap: Record<string, PortLinkPair[]>): PlacedEntity {
+function withLinkedPorts(
+  ent: PlacedEntity,
+  nextMap: Record<string, PortLinkPair[]>,
+  preferredFormat?: LinkedPortsFormat
+): PlacedEntity {
+  const format = detectEntityLinkedPortsFormat(ent) ?? preferredFormat ?? 'object';
   const comps = ent.rawComponents ? ent.rawComponents.map((c) => ({ ...c })) : [];
   const idx = comps.findIndex((c) => c?.type === 'DeviceLinkSource');
   const hasEntries = Object.keys(nextMap).length > 0;
 
   if (idx >= 0) {
     if (hasEntries) {
-      comps[idx] = { ...comps[idx], linkedPorts: nextMap };
+      comps[idx] = { ...comps[idx], linkedPorts: serializeLinkedPortsMap(nextMap, format) };
     } else {
       const rest = { ...comps[idx] };
       delete rest.linkedPorts;
@@ -54,7 +117,7 @@ function withLinkedPorts(ent: PlacedEntity, nextMap: Record<string, PortLinkPair
       }
     }
   } else if (hasEntries) {
-    comps.push({ type: 'DeviceLinkSource', linkedPorts: nextMap });
+    comps.push({ type: 'DeviceLinkSource', linkedPorts: serializeLinkedPortsMap(nextMap, format) });
   }
 
   return {
@@ -82,7 +145,8 @@ export function toggleEntityLink(
   sourceEnt: PlacedEntity,
   sinkEnt: PlacedEntity,
   sourcePort: string,
-  sinkPort: string
+  sinkPort: string,
+  preferredFormat?: LinkedPortsFormat
 ): { source: PlacedEntity; added: boolean } {
   const map = getRawLinkedPorts(sourceEnt);
   const key = String(sinkEnt.uid);
@@ -101,7 +165,7 @@ export function toggleEntityLink(
   else delete map[key];
 
   return {
-    source: withLinkedPorts(sourceEnt, map),
+    source: withLinkedPorts(sourceEnt, map, preferredFormat),
     added,
   };
 }
@@ -109,12 +173,16 @@ export function toggleEntityLink(
 /**
  * Clear ALL radio links from `sourceEnt` to `sinkEnt`.
  */
-export function clearEntityLinks(sourceEnt: PlacedEntity, sinkEnt: PlacedEntity): PlacedEntity {
+export function clearEntityLinks(
+  sourceEnt: PlacedEntity,
+  sinkEnt: PlacedEntity,
+  preferredFormat?: LinkedPortsFormat
+): PlacedEntity {
   const map = getRawLinkedPorts(sourceEnt);
   const key = String(sinkEnt.uid);
   if (!(key in map)) return sourceEnt;
   delete map[key];
-  return withLinkedPorts(sourceEnt, map);
+  return withLinkedPorts(sourceEnt, map, preferredFormat);
 }
 
 /**
@@ -149,7 +217,8 @@ export function computeDefaultLinkPairs(
 export function applyDefaultLinks(
   sourceEnt: PlacedEntity,
   sinkEnt: PlacedEntity,
-  defaults: PortLinkPair[]
+  defaults: PortLinkPair[],
+  preferredFormat?: LinkedPortsFormat
 ): PlacedEntity {
   if (defaults.length === 0) return sourceEnt;
   const map = getRawLinkedPorts(sourceEnt);
@@ -161,7 +230,7 @@ export function applyDefaultLinks(
     }
   }
   map[key] = current;
-  return withLinkedPorts(sourceEnt, map);
+  return withLinkedPorts(sourceEnt, map, preferredFormat);
 }
 
 /**

@@ -9,7 +9,7 @@ import {
   Wind,
   X,
 } from 'lucide-react';
-import type { EntityProto, SerializedGridData, TileProto } from '../types/ss14.ts';
+import type { EntityProto, LinkedPortsFormat, SerializedGridData, TileProto } from '../types/ss14.ts';
 import { exportSS14MapYaml, importSS14MapYaml, type ImportResult } from '../engine/ss14MapIO.ts';
 import { YamlHighlight } from './YamlHighlight.tsx';
 import { getMessages, type UiLang } from '../i18n.ts';
@@ -21,6 +21,7 @@ interface MapIOModalProps {
   grids: SerializedGridData[];
   activeGridUid: number;
   activeParallaxId?: string;
+  linkedPortsFormat?: LinkedPortsFormat;
   entityProtos: Map<string, EntityProto>;
   tileProtos: Map<string, TileProto>;
   onImportComplete: (result: ImportResult) => void;
@@ -34,6 +35,7 @@ export function MapIOModal({
   grids,
   activeGridUid,
   activeParallaxId,
+  linkedPortsFormat,
   entityProtos,
   tileProtos,
   onImportComplete,
@@ -66,10 +68,11 @@ export function MapIOModal({
       fixGridAtmos: fixAtmosExport,
       includeMapEntity: category === 'Map',
       parallaxId: activeParallaxId,
+      linkedPortsFormat,
       entityProtos,
       tileProtos,
     });
-  }, [mode, grids, activeGridUid, category, fixAtmosExport, activeParallaxId, entityProtos, tileProtos]);
+  }, [mode, grids, activeGridUid, category, fixAtmosExport, activeParallaxId, linkedPortsFormat, entityProtos, tileProtos]);
 
   const importPreview = useMemo(() => {
     if (mode !== 'import' || !importText.trim()) return { result: null as ImportResult | null, error: null as string | null };
