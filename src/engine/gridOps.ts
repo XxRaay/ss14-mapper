@@ -458,3 +458,109 @@ export function applyWorldTileOp(
     createdGridUid: newUid,
   };
 }
+
+/**
+ * Apply a batch of tile placements/erasures in IMMUTABLE WORLD coordinates.
+ * Orders non-space placements by 4-connected BFS starting from cells touching existing grids,
+ * so drawing a connected shape (line, rect, outline, circle, flood fill) in empty space never
+ * shifts coordinates per tile or fragments temporarily into separate grids.
+ */
+export function applyWorldTileBatch(
+  grids: SerializedGridData[],
+  activeGridUid: number,
+  entries: Array<{ wx: number; wy: number; tile: PlacedTile | null }>,
+  tileProtos: Map<string, TileProto>,
+  options: { autoMergeOnBridge?: boolean } = {}
+): TileOpResult {
+  if (entries.length === 0) return { grids, activeGridUid, changed: false };
+
+  // Deduplicate by world tile coordinate (last entry wins)
+  const byKey = new Map<string, { wx: number; wy: number; tile: PlacedTile | null }>();
+  for (const e of entries) {
+    byKey.set(tileKey(e.wx, e.wy), e);
+  }
+
+  const placements = new Map<string, { wx: number; wy: number; tile: PlacedTile }>();
+  const erasures: Array<{ wx: number; wy: number }> = [];
+  for (const [k, e] of byKey.entries()) {
+    if (e.tile && isNonSpaceTile(e.tile, tileProtos)) {
+      placements.set(k, { wx: e.wx, wy: e.wy, tile: e.tile });
+    } else {
+      erasures.push({ wx: e.wx, wy: e.wy });
+    }
+  }
+
+  // BFS-order placements so every 4-connected component grows into ONE single grid
+  const orderedPlacements: Array<{ wx: number; wy: number; tile: PlacedTile }> = [];
+  if (placements.size > 0) {
+    const visited = new Set<string>();
+    const queue: string[] = [];
+
+    // Prefer starting from cells that touch an existing grid
+    for (const [k, p] of placements.entries()) {
+      const touch = findGridsTouchingTile(grids, p.wx, p.wy, tileProtos);
+      if (touch.direct.length > 0 || touch.adjacent.length > 0) {
+        visited.add(k);
+        queue.push(k);
+      }
+    }
+
+    const drainQueue = () => {
+      let head = 0;
+      while (head < queue.length) {
+        const ck = queue[head++];
+        const item = placements.get(ck)!;
+        orderedPlacements.push(item);
+        for (let i = 0; i < 4; i++) {
+          const nk = tileKey(item.wx + DIRS[i][0], item.wy + DIRS[i][1]);
+          if (placements.has(nk) && !visited.has(nk)) {
+            visited.add(nk);
+            queue.push(nk);
+          }
+        }
+      }
+      queue.length = 0;
+    };
+
+    drainQueue();
+    for (const k of placements.keys()) {
+      if (visited.has(k)) continue;
+      visited.add(k);
+      queue.push(k);
+      drainQueue();
+    }
+  }
+
+  let curGrids = grids;
+  let curActiveUid = activeGridUid;
+  let changed = false;
+  let createdGridUid: number | undefined;
+  let removedGridUid: number | undefined;
+  const mergedSet = new Set<number>();
+  const splitSet = new Set<number>();
+
+  const runOp = (wx: number, wy: number, tile: PlacedTile | null) => {
+    const res = applyWorldTileOp(curGrids, curActiveUid, wx, wy, tile, tileProtos, options);
+    if (!res.changed) return;
+    changed = true;
+    curGrids = res.grids;
+    curActiveUid = res.activeGridUid;
+    if (res.createdGridUid !== undefined) createdGridUid = res.createdGridUid;
+    if (res.removedGridUid !== undefined) removedGridUid = res.removedGridUid;
+    if (res.mergedGridUids) for (const id of res.mergedGridUids) mergedSet.add(id);
+    if (res.splitGridUids) for (const id of res.splitGridUids) splitSet.add(id);
+  };
+
+  for (const p of orderedPlacements) runOp(p.wx, p.wy, p.tile);
+  for (const er of erasures) runOp(er.wx, er.wy, null);
+
+  return {
+    grids: curGrids,
+    activeGridUid: curActiveUid,
+    changed,
+    createdGridUid,
+    removedGridUid,
+    mergedGridUids: mergedSet.size > 0 ? Array.from(mergedSet) : undefined,
+    splitGridUids: splitSet.size > 0 ? Array.from(splitSet) : undefined,
+  };
+}

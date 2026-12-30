@@ -1,6 +1,7 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  applyWorldTileBatch,
   applyWorldTileOp,
   findGridsTouchingTile,
   mergeGrids,
@@ -202,5 +203,52 @@ describe('RobustToolbox live grid operations (gridOps)', () => {
     assert.equal(spawned[0].offsetX, 10.5);
     assert.equal(spawned[0].offsetY, 0.5);
     assert.equal(spawned[0].tiles.size, 1);
+  });
+
+  it('applyWorldTileBatch keeps shapes drawn in empty space exact and 4-connected in ONE grid', () => {
+    // 1) Straight vertical line of 8 tiles drawn in empty space at x=10, y=5..12
+    const lineEntries = Array.from({ length: 8 }, (_, i) => ({ wx: 10, wy: 5 + i, tile: steel }));
+    const lineRes = applyWorldTileBatch([], 0, lineEntries, tileProtos);
+    assert.equal(lineRes.grids.length, 1);
+    assert.equal(lineRes.grids[0].offsetX, 10);
+    assert.equal(lineRes.grids[0].offsetY, 5);
+    assert.equal(lineRes.grids[0].tiles.size, 8);
+    for (let i = 0; i < 8; i++) {
+      assert.ok(lineRes.grids[0].tiles.has(`0,${i}`), `Missing tile 0,${i}`);
+    }
+
+    // 2) Hollow rectangle drawn in arbitrary shuffled order in empty space -> still ONE grid!
+    const rectCells = [
+      { wx: 0, wy: 0, tile: steel },
+      { wx: 3, wy: 3, tile: steel }, // opposite corner first!
+      { wx: 1, wy: 0, tile: steel },
+      { wx: 2, wy: 0, tile: steel },
+      { wx: 3, wy: 0, tile: steel },
+      { wx: 3, wy: 1, tile: steel },
+      { wx: 3, wy: 2, tile: steel },
+      { wx: 0, wy: 1, tile: steel },
+      { wx: 0, wy: 2, tile: steel },
+      { wx: 0, wy: 3, tile: steel },
+      { wx: 1, wy: 3, tile: steel },
+      { wx: 2, wy: 3, tile: steel },
+    ];
+    const rectRes = applyWorldTileBatch([], 0, rectCells, tileProtos);
+    assert.equal(rectRes.grids.length, 1);
+    assert.equal(rectRes.grids[0].tiles.size, 12);
+    assert.equal(rectRes.splitGridUids, undefined);
+
+    // 3) Starting with an existing grid far away at (100, 200), a new line at (10, 5..9) must NOT drift!
+    const existing = emptyGrid(2, 100, 200);
+    existing.tiles.set('0,0', steel);
+    const secondLine = Array.from({ length: 5 }, (_, i) => ({ wx: 10, wy: 5 + i, tile: steel }));
+    const res2 = applyWorldTileBatch([existing], 2, secondLine, tileProtos);
+    assert.equal(res2.grids.length, 2);
+    const added = res2.grids.find((g) => g.uid !== 2)!;
+    assert.equal(added.offsetX, 10);
+    assert.equal(added.offsetY, 5);
+    assert.equal(added.tiles.size, 5);
+    for (let i = 0; i < 5; i++) {
+      assert.ok(added.tiles.has(`0,${i}`));
+    }
   });
 });

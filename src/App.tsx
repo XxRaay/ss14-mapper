@@ -69,7 +69,7 @@ import { SetupModal } from './components/SetupModal.tsx';
 import type { VvComponentCatalogItem } from './engine/vv.ts';
 import { getMessages, localeToUiLang, type UiLang } from './i18n.ts';
 import type { ImportResult } from './engine/ss14MapIO.ts';
-import { applyWorldTileOp, gridBaseX, gridBaseY, splitSingleGridKeepingLargest } from './engine/gridOps.ts';
+import { applyWorldTileBatch, applyWorldTileOp, gridBaseX, gridBaseY, splitSingleGridKeepingLargest } from './engine/gridOps.ts';
 import {
   applyDefaultLinks,
   clearEntityLinks,
@@ -1262,6 +1262,51 @@ export default function App() {
     [flushActiveGridToList, cloneGridsSnapshot, applyGridsState, recordOp, syncCountsAndHistory, scheduleRender]
   );
 
+  const placeTilesBatch = useCallback(
+    (items: Array<{ x: number; y: number; tileProto: TileProto | null }>) => {
+      if (items.length === 0) return;
+      flushActiveGridToList();
+      const startActive = gridsListRef.current.find((g) => g.uid === activeGridUidRef.current);
+      const baseWX = startActive ? gridBaseX(startActive) : 0;
+      const baseWY = startActive ? gridBaseY(startActive) : 0;
+
+      // Resolve ALL coordinates into immutable world space BEFORE touching any grid!
+      const worldEntries = items.map(({ x, y, tileProto }) => {
+        const wx = baseWX + x;
+        const wy = baseWY + y;
+        const tile: PlacedTile | null =
+          !tileProto || tileProto.isSpace
+            ? null
+            : { id: tileProto.id, variant: hashTileVariant(wx, wy, tileProto.variants) };
+        return { wx, wy, tile };
+      });
+
+      const prevSnapshot = cloneGridsSnapshot();
+      const prevActiveUid = activeGridUidRef.current;
+
+      const res = applyWorldTileBatch(
+        gridsListRef.current,
+        activeGridUidRef.current,
+        worldEntries,
+        stateRef.current.tileProtoMap,
+        { autoMergeOnBridge: autoMergeOnBridgeRef.current }
+      );
+      if (!res.changed) return;
+
+      applyGridsState(res.grids, res.activeGridUid);
+      recordOp({
+        kind: 'grid-snapshot',
+        prevGrids: prevSnapshot,
+        prevActiveUid,
+        nextGrids: cloneGridsSnapshot(),
+        nextActiveUid: res.activeGridUid,
+      });
+      syncCountsAndHistory();
+      scheduleRender();
+    },
+    [flushActiveGridToList, cloneGridsSnapshot, applyGridsState, recordOp, syncCountsAndHistory, scheduleRender]
+  );
+
   const autoShapeBasicPipesAround = useCallback(
     (cx: number, cy: number, layer: 0 | 1 | 2) => {
       const s = stateRef.current;
@@ -2104,12 +2149,7 @@ export default function App() {
             s.entityProtoMap
           );
           if (cells.length > 0) {
-            activeStrokeOpsRef.current = [];
-            const savedBrush = stateRef.current.tileBrushSize;
-            stateRef.current.tileBrushSize = 1;
-            for (const c of cells) placeTileAt(c.x, c.y, s.selectedTile);
-            stateRef.current.tileBrushSize = savedBrush;
-            commitStroke();
+            placeTilesBatch(cells.map((c) => ({ x: c.x, y: c.y, tileProto: s.selectedTile })));
           }
           return;
         }
@@ -2383,10 +2423,7 @@ export default function App() {
       const cells = getShapeCells(sd.kind, sd.x0, sd.y0, sd.x1, sd.y1);
       activeStrokeOpsRef.current = [];
       if (sd.target === 'tile' && s.selectedTile) {
-        const savedBrush = stateRef.current.tileBrushSize;
-        stateRef.current.tileBrushSize = 1;
-        for (const c of cells) placeTileAt(c.x, c.y, s.selectedTile);
-        stateRef.current.tileBrushSize = savedBrush;
+        placeTilesBatch(cells.map((c) => ({ x: c.x, y: c.y, tileProto: s.selectedTile })));
       } else if (sd.target === 'entity' && s.selectedEntity) {
         for (const c of cells) placeEntityAt(c.x, c.y, s.selectedEntity, true);
       } else if (sd.target === 'decal' && s.selectedDecal) {
@@ -2407,8 +2444,7 @@ export default function App() {
       activeStrokeOpsRef.current = [];
 
       if (s.activeTool === 'tile-noise' && s.tileNoiseItems.length > 0) {
-        const savedBrush = stateRef.current.tileBrushSize;
-        stateRef.current.tileBrushSize = 1;
+        const batch: Array<{ x: number; y: number; tileProto: TileProto | null }> = [];
         for (let y = minY; y <= maxY; y++) {
           for (let x = minX; x <= maxX; x++) {
             const dens = coordHashRng(s.tileNoiseSeed, x, y, 1) * 100;
@@ -2416,10 +2452,10 @@ export default function App() {
             const pick = pickWeighted(s.tileNoiseItems, coordHashRng(s.tileNoiseSeed, x, y, 2));
             if (!pick) continue;
             const tp = s.tileProtoMap.get(pick.id);
-            if (tp) placeTileAt(x, y, tp);
+            if (tp) batch.push({ x, y, tileProto: tp });
           }
         }
-        stateRef.current.tileBrushSize = savedBrush;
+        placeTilesBatch(batch);
       } else if (s.activeTool === 'decal-noise' && s.decalNoiseItems.length > 0) {
         for (let y = minY; y <= maxY; y++) {
           for (let x = minX; x <= maxX; x++) {
@@ -2460,7 +2496,7 @@ export default function App() {
     ps.painting = false;
     ps.erasing = false;
     commitStroke();
-  }, [commitStroke, placeTileAt, placeEntityAt, placeDecalAt, recordOp, syncCountsAndHistory, scheduleRender]);
+  }, [commitStroke, placeTilesBatch, placeEntityAt, placeDecalAt, recordOp, syncCountsAndHistory, scheduleRender]);
 
   useEffect(() => {
     const canvas = canvasRef.current;
