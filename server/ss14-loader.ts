@@ -4,6 +4,7 @@ import { load as yamlLoad, JSON_SCHEMA } from 'js-yaml';
 import type {
   ColorPaletteDef,
   DecalProto,
+  DevicePortProto,
   EntityProto,
   IconSmoothDef,
   ParallaxConfigLayer,
@@ -600,7 +601,7 @@ export class SS14Repository {
       try {
         const cached = JSON.parse(fs.readFileSync(this.cachePath, 'utf-8')) as SS14IndexPayload;
         if (
-          cached.cacheVersion === 8 &&
+          cached.cacheVersion === 9 &&
           cached.ss14Root === this.ss14Root &&
           cached.locale === this.locale &&
           cached.entities?.length > 100 &&
@@ -644,6 +645,8 @@ export class SS14Repository {
     const decals: DecalProto[] = [];
     const palettes: ColorPaletteDef[] = [];
     const rawParallaxes = new Map<string, Record<string, any>>();
+    const sourcePortsMap = new Map<string, DevicePortProto>();
+    const sinkPortsMap = new Map<string, DevicePortProto>();
     let entityFileCount = 0;
 
     for (const file of allProtoFiles) {
@@ -660,7 +663,7 @@ export class SS14Repository {
         continue;
       }
 
-      if (!/type:\s*(entity|tile|entityCategory|decal|palette|parallax)\b/.test(txt)) continue;
+      if (!/type:\s*(entity|tile|entityCategory|decal|palette|parallax|sourcePort|sinkPort)\b/.test(txt)) continue;
 
       let docs: Record<string, any>[];
       try {
@@ -714,6 +717,23 @@ export class SS14Repository {
           });
         } else if (doc.type === 'parallax') {
           rawParallaxes.set(doc.id, doc);
+        } else if (doc.type === 'sourcePort') {
+          const nameKey = typeof doc.name === 'string' ? doc.name : '';
+          const descKey = typeof doc.description === 'string' ? doc.description : '';
+          sourcePortsMap.set(doc.id, {
+            id: doc.id,
+            name: resolveFtlValue(ftlMap.get(nameKey)?.val, ftlMap) ?? (nameKey || doc.id),
+            description: resolveFtlValue(ftlMap.get(descKey)?.val, ftlMap) ?? (descKey || undefined),
+            defaultLinks: Array.isArray(doc.defaultLinks) ? doc.defaultLinks.map(String) : undefined,
+          });
+        } else if (doc.type === 'sinkPort') {
+          const nameKey = typeof doc.name === 'string' ? doc.name : '';
+          const descKey = typeof doc.description === 'string' ? doc.description : '';
+          sinkPortsMap.set(doc.id, {
+            id: doc.id,
+            name: resolveFtlValue(ftlMap.get(nameKey)?.val, ftlMap) ?? (nameKey || doc.id),
+            description: resolveFtlValue(ftlMap.get(descKey)?.val, ftlMap) ?? (descKey || undefined),
+          });
         } else if (doc.type === 'palette') {
           if (doc.colors && typeof doc.colors === 'object') {
             const colors: Array<{ name: string; hex: string }> = [];
@@ -943,6 +963,11 @@ export class SS14Repository {
       const placementMode = typeof placement.mode === 'string' ? placement.mode : 'SnapgridCenter';
       const placementSnap = Array.isArray(placement.snap) ? placement.snap.map(String) : [];
 
+      const dlsComp = comps.get('DeviceLinkSource');
+      const dlkComp = comps.get('DeviceLinkSink');
+      const sourcePorts = Array.isArray(dlsComp?.ports) ? dlsComp.ports.map(String) : undefined;
+      const sinkPorts = Array.isArray(dlkComp?.ports) ? dlkComp.ports.map(String) : undefined;
+
       entities.push({
         id,
         name: locName,
@@ -963,6 +988,8 @@ export class SS14Repository {
         iconColor,
         iconSmooth,
         cableVis,
+        sourcePorts: sourcePorts?.length ? sourcePorts : undefined,
+        sinkPorts: sinkPorts?.length ? sinkPorts : undefined,
         replacementKey: typeof replComp?.key === 'string' ? replComp.key : undefined,
         placementMode,
         placementSnap,
@@ -1011,8 +1038,11 @@ export class SS14Repository {
     });
     const parallax = parallaxes.find((p) => p.id === 'Default')?.layers ?? parallaxes[0]?.layers ?? [];
 
+    const sourcePortsList = Array.from(sourcePortsMap.values()).sort((a, b) => a.id.localeCompare(b.id));
+    const sinkPortsList = Array.from(sinkPortsMap.values()).sort((a, b) => a.id.localeCompare(b.id));
+
     const payload: SS14IndexPayload = {
-      cacheVersion: 8,
+      cacheVersion: 9,
       ss14Root: this.ss14Root,
       locale: this.locale,
       loadedAt: new Date().toISOString(),
@@ -1033,6 +1063,8 @@ export class SS14Repository {
       palettes,
       parallax,
       parallaxes,
+      sourcePorts: sourcePortsList,
+      sinkPorts: sinkPortsList,
     };
 
     this.index = payload;

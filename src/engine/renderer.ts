@@ -81,6 +81,7 @@ function hexToRgbTuple(hex: string): [number, number, number] {
 import type { SS14ParallaxRenderer } from './parallax.ts';
 import { drawSmoothedEntity, type TileLookup } from './smoothing.ts';
 import { spriteCache } from './sprites.ts';
+import { collectAllLinksForGrid } from './deviceLink.ts';
 
 export interface CameraState {
   x: number; // world units (East +X)
@@ -123,6 +124,8 @@ export interface RenderOptions {
   activeGridOffset: { x: number; y: number };
   activeGridVisible?: boolean;
   worldVersion: number;
+  linkSourceUid?: number | null;
+  showDeviceLinks?: boolean;
 }
 
 function isEntityLayerVisible(proto: EntityProto, layers: LayerVisibility): boolean {
@@ -664,6 +667,79 @@ export function renderMapperCanvas(
       const mix = FIX_GRID_ATMOS_MIXES[mode] ?? FIX_GRID_ATMOS_MIXES[0];
       ctx.fillStyle = mix.color;
       ctx.fillRect(sx, sy, w, h);
+    }
+    ctx.restore();
+  }
+
+  // 5.55. Device Linking (Net#Link ™) Radio Wire Overlay
+  if (showActive && (opts.activeTool === 'device-link' || opts.showDeviceLinks)) {
+    const allLinks = collectAllLinksForGrid(entities);
+    ctx.save();
+    // Highlight all linkable devices when tool is active
+    if (opts.activeTool === 'device-link') {
+      for (let i = 0; i < visible.length; i++) {
+        const { ent, proto } = visible[i];
+        const hasSrc = Boolean(proto.sourcePorts?.length);
+        const hasSink = Boolean(proto.sinkPorts?.length);
+        if (!hasSrc && !hasSink) continue;
+        const sx = Math.floor(worldToScreenX(ent.x - 0.5));
+        const sy = Math.floor(worldToScreenY(ent.y + 0.5));
+        const w = Math.max(2, Math.floor(worldToScreenX(ent.x + 0.5)) - sx);
+        const h = Math.max(2, Math.floor(worldToScreenY(ent.y - 0.5)) - sy);
+        const isSource = opts.linkSourceUid === ent.uid;
+        const isHover = opts.hoveredEntityUid === ent.uid;
+        ctx.strokeStyle = isSource ? '#FFD966' : isHover ? '#00FFFF' : hasSrc && hasSink ? '#52E5A8' : hasSrc ? '#E6B812' : '#52B4E9';
+        ctx.lineWidth = isSource ? 2.5 : isHover ? 2 : 1.25;
+        ctx.strokeRect(sx + 1, sy + 1, Math.max(1, w - 2), Math.max(1, h - 2));
+      }
+    }
+    // Draw cyan quadratic Bezier radio link lines with directional arrow tips
+    for (let i = 0; i < allLinks.length; i++) {
+      const { source, sink, pairs } = allLinks[i];
+      const x1 = worldToScreenX(source.x);
+      const y1 = worldToScreenY(source.y);
+      const x2 = worldToScreenX(sink.x);
+      const y2 = worldToScreenY(sink.y);
+      const focused = opts.linkSourceUid === source.uid || opts.linkSourceUid === sink.uid;
+      const dx = x2 - x1;
+      const dy = y2 - y1;
+      const dist = Math.hypot(dx, dy);
+      if (dist < 1) continue;
+      const nx = -dy / dist;
+      const ny = dx / dist;
+      const bow = Math.min(36, dist * 0.16);
+      const mx = (x1 + x2) / 2 + nx * bow;
+      const my = (y1 + y2) / 2 + ny * bow;
+      ctx.globalAlpha = focused ? 0.96 : opts.activeTool === 'device-link' ? 0.72 : 0.45;
+      ctx.strokeStyle = focused ? '#00FFFF' : '#26D8E8';
+      ctx.lineWidth = focused ? 2.2 : 1.5;
+      ctx.beginPath();
+      ctx.moveTo(x1, y1);
+      ctx.quadraticCurveTo(mx, my, x2, y2);
+      ctx.stroke();
+      const tt = 0.88;
+      const ax = (1 - tt) * (1 - tt) * x1 + 2 * (1 - tt) * tt * mx + tt * tt * x2;
+      const ay = (1 - tt) * (1 - tt) * y1 + 2 * (1 - tt) * tt * my + tt * tt * y2;
+      const ang = Math.atan2(y2 - my, x2 - mx);
+      const headLen = focused ? 8 : 6;
+      ctx.fillStyle = focused ? '#00FFFF' : '#26D8E8';
+      ctx.beginPath();
+      ctx.moveTo(ax, ay);
+      ctx.lineTo(ax - headLen * Math.cos(ang - 0.45), ay - headLen * Math.sin(ang - 0.45));
+      ctx.lineTo(ax - headLen * Math.cos(ang + 0.45), ay - headLen * Math.sin(ang + 0.45));
+      ctx.closePath();
+      ctx.fill();
+      if (focused && tilePx >= 16) {
+        const bx = (x1 + x2 + 2 * mx) / 4;
+        const by = (y1 + y2 + 2 * my) / 4;
+        ctx.font = '600 9px "JetBrains Mono", monospace';
+        const txt = String(pairs.length);
+        const tw = ctx.measureText(txt).width;
+        ctx.fillStyle = 'rgba(10, 18, 24, 0.9)';
+        ctx.fillRect(bx - tw / 2 - 3, by - 6, tw + 6, 12);
+        ctx.fillStyle = '#00FFFF';
+        ctx.fillText(txt, bx - tw / 2, by + 3);
+      }
     }
     ctx.restore();
   }

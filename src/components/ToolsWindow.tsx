@@ -114,7 +114,6 @@ interface ToolsWindowProps {
   activeGridUid: number;
   onSelectGrid: (uid: number) => void;
   onAddGrid: () => void;
-  onAutoSplitGrids: () => void;
   autoMergeOnBridge: boolean;
   onToggleAutoMergeOnBridge: () => void;
   onUpdateGrid: (uid: number, patch: Partial<MapGridMeta>) => void;
@@ -923,24 +922,14 @@ export function ToolsWindow(props: ToolsWindowProps) {
         {/* === GRIDS === */}
         {props.activeTab === 'grids' && (
           <>
-            <div className="grid grid-cols-2 gap-1.5">
-              <button
-                type="button"
-                onClick={props.onAddGrid}
-                className="h-7 px-2 flex items-center justify-center gap-1 text-[11px] font-medium rounded-[2px] bg-[#2f3347] hover:bg-[#3f445e] border border-[#464966] text-[#fff5ee]"
-              >
-                <Plus className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
-                <span className="truncate">{t.newGrid}</span>
-              </button>
-              <button
-                type="button"
-                onClick={props.onAutoSplitGrids}
-                title={t.splitIslandsTitle}
-                className="h-7 px-2 flex items-center justify-center gap-1 text-[11px] font-medium rounded-[2px] bg-[#26384d] hover:bg-[#314a66] border border-[#4e739e] text-[#cfe4ff]"
-              >
-                <span className="truncate">{t.splitIslands}</span>
-              </button>
-            </div>
+            <button
+              type="button"
+              onClick={props.onAddGrid}
+              className="h-7 px-2 flex items-center justify-center gap-1 text-[11px] font-medium rounded-[2px] bg-[#2f3347] hover:bg-[#3f445e] border border-[#464966] text-[#fff5ee]"
+            >
+              <Plus className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+              <span className="truncate">{t.newGrid}</span>
+            </button>
 
             <label
               className="flex items-center gap-2 px-2 py-1 rounded-[2px] bg-[#161923] border border-[#2f354a] text-[11px] text-[#cfd6ea] cursor-pointer"

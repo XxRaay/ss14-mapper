@@ -5,6 +5,7 @@ import {
   FileCode2,
   Grid3x3,
   Layers,
+  Link2,
   Pipette,
   Redo2,
   RefreshCw,
@@ -52,11 +53,17 @@ import { TileSpawnWindow } from './components/TileSpawnWindow.tsx';
 import { DecalSpawnWindow } from './components/DecalSpawnWindow.tsx';
 import { ToolsWindow, type CompApplyMask } from './components/ToolsWindow.tsx';
 import { MapIOModal } from './components/MapIOModal.tsx';
+import { DeviceLinkModal } from './components/DeviceLinkModal.tsx';
 import { SetupModal } from './components/SetupModal.tsx';
 import { getMessages, localeToUiLang, type UiLang } from './i18n.ts';
 import type { ImportResult } from './engine/ss14MapIO.ts';
-import { splitGridIntoConnectedIslands } from './engine/gridSplit.ts';
-import { applyWorldTileOp, gridBaseX, gridBaseY } from './engine/gridOps.ts';
+import { applyWorldTileOp, gridBaseX, gridBaseY, splitSingleGridKeepingLargest } from './engine/gridOps.ts';
+import {
+  applyDefaultLinks,
+  clearEntityLinks,
+  ensureSinkComponent,
+  toggleEntityLink,
+} from './engine/deviceLink.ts';
 import { DecalIcon, EntityIcon, TileIcon } from './components/SpritePreview.tsx';
 
 type HistoryEntry =
@@ -208,6 +215,11 @@ export default function App() {
   const [clearConfirm, setClearConfirm] = useState(false);
   const [savedNotice, setSavedNotice] = useState(false);
   const [mapIOMode, setMapIOMode] = useState<'export' | 'import' | null>(null);
+  const [linkSourceUid, setLinkSourceUid] = useState<number | null>(null);
+  const linkSourceUidRef = useRef<number | null>(null);
+  linkSourceUidRef.current = linkSourceUid;
+  const [linkModalPair, setLinkModalPair] = useState<{ sourceUid: number; sinkUid: number } | null>(null);
+  const [linkRev, setLinkRev] = useState(0);
   const mapRestoredRef = useRef(false);
   const saveTimerRef = useRef<number | null>(null);
   const worldVersionRef = useRef(1);
@@ -574,6 +586,7 @@ export default function App() {
             return ag ? ag.visible : true;
           })(),
           worldVersion: worldVersionRef.current,
+          linkSourceUid: linkSourceUidRef.current,
         }
       );
       ctx.restore();
@@ -739,35 +752,6 @@ export default function App() {
     scheduleSaveMap();
   }, [flushActiveGridToList, handleSelectGrid, scheduleSaveMap]);
 
-  const handleAutoSplitGrids = useCallback(() => {
-    flushActiveGridToList();
-    const prevActive = gridsListRef.current.find((g) => g.uid === activeGridUidRef.current);
-    const prevOffX = prevActive?.offsetX ?? 0;
-    const prevOffY = prevActive?.offsetY ?? 0;
-    const split = splitGridIntoConnectedIslands(gridsListRef.current, stateRef.current.tileProtoMap);
-    if (split.length === 0) return;
-    gridsListRef.current = split;
-    const first = split[0];
-    activeGridUidRef.current = first.uid;
-    setActiveGridUid(first.uid);
-    tilesRef.current = first.tiles;
-    decalsRef.current = first.decals;
-    entitiesRef.current = first.entities;
-    rebuildEntitySpatialIndex();
-    // Adjust camera by delta offset so view stays locked on the same world position!
-    camRef.current.x -= first.offsetX - prevOffX;
-    camRef.current.y -= first.offsetY - prevOffY;
-    setCounts({
-      tiles: first.tiles.size,
-      decals: first.decals.length,
-      entities: first.entities.length,
-    });
-    refreshGridsSummary();
-    worldVersionRef.current += 1;
-    scheduleSaveMap();
-    scheduleRender();
-  }, [flushActiveGridToList, rebuildEntitySpatialIndex, refreshGridsSummary, scheduleSaveMap, scheduleRender]);
-
   const handleUpdateGrid = useCallback(
     (uid: number, patch: Partial<MapGridMeta>) => {
       const g = gridsListRef.current.find((x) => x.uid === uid);
@@ -884,11 +868,26 @@ export default function App() {
       });
       setHistorySizes({ undo: 0, redo: 0 });
       refreshGridsSummary();
+
+      if (result.category === 'Map') {
+        const nextParallaxId = result.parallaxId || 'Default';
+        setActiveParallaxId(nextParallaxId);
+        try {
+          localStorage.setItem('ss14-mapper-parallax', nextParallaxId);
+        } catch {
+          // ignore
+        }
+        const found = (index?.parallaxes ?? []).find((p) => p.id === nextParallaxId);
+        if (found) {
+          parallaxRef.current.setParallax(found.id, found.layers, true);
+        }
+      }
+
       worldVersionRef.current += 1;
       scheduleSaveMap();
       scheduleRender();
     },
-    [rebuildEntitySpatialIndex, refreshGridsSummary, scheduleSaveMap, scheduleRender]
+    [index, rebuildEntitySpatialIndex, refreshGridsSummary, scheduleSaveMap, scheduleRender]
   );
 
   // Load SS14 index directly from backend plugin reading configured SS14 repository
@@ -1797,46 +1796,144 @@ export default function App() {
     (baseX: number, baseY: number) => {
       const cb = stateRef.current.clipboard;
       if (!cb) return;
-      const ops: HistoryEntry[] = [];
+      const prevGrids = cloneGridsSnapshot();
+      const prevActiveUid = activeGridUidRef.current;
+      flushActiveGridToList();
+
+      const startActive = gridsListRef.current.find((g) => g.uid === prevActiveUid);
+      const baseWX = startActive ? gridBaseX(startActive) : 0;
+      const baseWY = startActive ? gridBaseY(startActive) : 0;
+      const pasteWorldX = baseWX + baseX;
+      const pasteWorldY = baseWY + baseY;
+
+      // Build pasted content in world coords as a standalone candidate grid
+      let nextEntUid = nextUidRef.current;
+      let nextDecUid = nextDecalUidRef.current;
+      const pastedTiles = new Map<string, PlacedTile>();
       for (const t of cb.tiles) {
-        const tx = baseX + Math.round(t.dx);
-        const ty = baseY + Math.round(t.dy);
-        const k = tileKey(tx, ty);
-        const prev = tilesRef.current.get(k);
-        const next = { ...t.tile };
-        tilesRef.current.set(k, next);
-        ops.push({ kind: 'tile', key: k, prev, next });
+        const tx = Math.round(t.dx);
+        const ty = Math.round(t.dy);
+        pastedTiles.set(tileKey(tx, ty), { ...t.tile });
       }
-      for (const d of cb.decals) {
-        const dec: PlacedDecal = {
-          uid: nextDecalUidRef.current++,
-          ...d.dec,
-          x: baseX + d.dx,
-          y: baseY + d.dy,
+      const pastedDecals: PlacedDecal[] = cb.decals.map((d) => ({
+        uid: nextDecUid++,
+        ...d.dec,
+        x: d.dx,
+        y: d.dy,
+      }));
+      const pastedEntities: PlacedEntity[] = cb.entities.map((e) => ({
+        uid: nextEntUid++,
+        ...e.ent,
+        x: e.dx,
+        y: e.dy,
+      }));
+      nextUidRef.current = nextEntUid;
+      nextDecalUidRef.current = nextDecUid;
+
+      if (pastedTiles.size === 0 && pastedDecals.length === 0 && pastedEntities.length === 0) return;
+
+      // If clipboard has tiles and doesn't touch an existing grid (or starts from 0 grids), spawn as its own separate grid!
+      const s = stateRef.current;
+      const usedUids = new Set(gridsListRef.current.map((g) => g.uid));
+      let nextGid = Math.max(2, ...gridsListRef.current.map((g) => g.uid + 1));
+      const allocGid = () => {
+        while (usedUids.has(nextGid)) nextGid++;
+        const u = nextGid++;
+        usedUids.add(u);
+        return u;
+      };
+
+      const checkTouchesExisting = (g: SerializedGridData): boolean => {
+        if (g.tiles.size === 0 || pastedTiles.size === 0) return false;
+        const gox = gridBaseX(g);
+        const goy = gridBaseY(g);
+        for (const k of pastedTiles.keys()) {
+          const comma = k.indexOf(',');
+          const wx = pasteWorldX + Number(k.slice(0, comma));
+          const wy = pasteWorldY + Number(k.slice(comma + 1));
+          const lx = wx - gox;
+          const ly = wy - goy;
+          if (
+            g.tiles.has(tileKey(lx, ly)) ||
+            g.tiles.has(tileKey(lx + 1, ly)) ||
+            g.tiles.has(tileKey(lx - 1, ly)) ||
+            g.tiles.has(tileKey(lx, ly + 1)) ||
+            g.tiles.has(tileKey(lx, ly - 1))
+          ) {
+            return true;
+          }
+        }
+        return false;
+      };
+
+      const touching =
+        pastedTiles.size > 0
+          ? gridsListRef.current.find(checkTouchesExisting)
+          : startActive;
+
+      let nextGrids: SerializedGridData[];
+      let nextActiveUid: number;
+
+      if (pastedTiles.size > 0 && !touching) {
+        // Spawn as a brand-new separate grid at the pasted world coordinates!
+        const newUid = allocGid();
+        const newGrid: SerializedGridData = {
+          uid: newUid,
+          name: `grid-${newUid}`,
+          offsetX: pasteWorldX,
+          offsetY: pasteWorldY,
+          isShuttle: false,
+          hasAtmos: true,
+          visible: true,
+          tiles: pastedTiles,
+          decals: pastedDecals,
+          entities: pastedEntities,
         };
-        decalsRef.current.push(dec);
-        ops.push({ kind: 'decal-add', dec });
+        const { primary, spawned } = splitSingleGridKeepingLargest(newGrid, s.tileProtoMap, allocGid);
+        nextGrids = [...gridsListRef.current, primary, ...spawned];
+        nextActiveUid = primary.uid;
+      } else {
+        // Merge pasted content onto the target grid (touching or active grid)
+        const target = touching ?? startActive;
+        if (!target) return;
+        const offDX = pasteWorldX - gridBaseX(target);
+        const offDY = pasteWorldY - gridBaseY(target);
+        const tiles = new Map(target.tiles);
+        for (const [k, tile] of pastedTiles.entries()) {
+          const comma = k.indexOf(',');
+          const tx = Number(k.slice(0, comma)) + offDX;
+          const ty = Number(k.slice(comma + 1)) + offDY;
+          tiles.set(tileKey(tx, ty), { ...tile });
+        }
+        const decals = [
+          ...target.decals,
+          ...pastedDecals.map((d) => ({ ...d, x: d.x + offDX, y: d.y + offDY })),
+        ];
+        const entities = [
+          ...target.entities,
+          ...pastedEntities.map((e) => ({ ...e, x: e.x + offDX, y: e.y + offDY })),
+        ];
+        const updatedTarget: SerializedGridData = { ...target, tiles, decals, entities };
+        const { primary, spawned } = splitSingleGridKeepingLargest(updatedTarget, s.tileProtoMap, allocGid);
+        nextGrids = [
+          ...gridsListRef.current.map((g) => (g.uid === target.uid ? primary : g)),
+          ...spawned,
+        ];
+        nextActiveUid = primary.uid;
       }
-      for (const e of cb.entities) {
-        const ent: PlacedEntity = {
-          uid: nextUidRef.current++,
-          ...e.ent,
-          x: baseX + e.dx,
-          y: baseY + e.dy,
-        };
-        entitiesRef.current.push(ent);
-        indexEntityIntoTile(ent);
-        ops.push({ kind: 'entity-add', ent });
-      }
-      if (ops.length > 0) {
-        undoStackRef.current.push(ops.length === 1 ? ops[0] : { kind: 'batch', ops });
-        if (undoStackRef.current.length > 200) undoStackRef.current.shift();
-        redoStackRef.current = [];
-        syncCountsAndHistory();
-        scheduleRender();
-      }
+
+      applyGridsState(nextGrids, nextActiveUid);
+      recordOp({
+        kind: 'grid-snapshot',
+        prevGrids,
+        prevActiveUid,
+        nextGrids: cloneGridsSnapshot(),
+        nextActiveUid,
+      });
+      syncCountsAndHistory();
+      scheduleRender();
     },
-    [indexEntityIntoTile, syncCountsAndHistory, scheduleRender]
+    [flushActiveGridToList, cloneGridsSnapshot, applyGridsState, recordOp, syncCountsAndHistory, scheduleRender]
   );
 
   // Component copy / apply helpers
@@ -2029,6 +2126,41 @@ export default function App() {
       if (e.button === 0) {
         if (s.activeTool === 'pick') {
           pickAt(hover.tileX, hover.tileY, hover.worldX, hover.worldY);
+          return;
+        }
+        if (s.activeTool === 'device-link') {
+          const list = entityByTileRef.current.get(tileKey(hover.tileX, hover.tileY)) ?? [];
+          // Pick topmost entity that has source or sink ports
+          const linkable = [...list]
+            .sort((a, b) => (s.entityProtoMap.get(b.protoId)?.drawDepth ?? 0) - (s.entityProtoMap.get(a.protoId)?.drawDepth ?? 0))
+            .find((ent) => {
+              const p = s.entityProtoMap.get(ent.protoId);
+              return Boolean(
+                p?.sourcePorts?.length ||
+                  p?.sinkPorts?.length ||
+                  ent.rawComponents?.some((c) => c?.type === 'DeviceLinkSource' || c?.type === 'DeviceLinkSink')
+              );
+            });
+          if (!linkable) {
+            setLinkSourceUid(null);
+            linkSourceUidRef.current = null;
+            scheduleRender();
+            return;
+          }
+          const curSrcUid = linkSourceUidRef.current;
+          if (curSrcUid === null) {
+            setLinkSourceUid(linkable.uid);
+            linkSourceUidRef.current = linkable.uid;
+            scheduleRender();
+            return;
+          }
+          if (curSrcUid === linkable.uid) {
+            setLinkSourceUid(null);
+            linkSourceUidRef.current = null;
+            scheduleRender();
+            return;
+          }
+          setLinkModalPair({ sourceUid: curSrcUid, sinkUid: linkable.uid });
           return;
         }
         if (s.activeTool === 'comp-copy') {
@@ -2416,8 +2548,19 @@ export default function App() {
         setLayers((prev) => ({ ...prev, lightingEnabled: !prev.lightingEnabled }));
       } else if (e.code === 'KeyE') {
         setActiveTool((prev) => (prev === 'pick' ? (selectedEntity ? 'entity' : selectedTile ? 'tile' : 'none') : 'pick'));
+      } else if (e.code === 'KeyJ') {
+        setActiveTool((prev) => {
+          const next = prev === 'device-link' ? 'none' : 'device-link';
+          if (next !== 'device-link') {
+            setLinkSourceUid(null);
+            linkSourceUidRef.current = null;
+          }
+          return next;
+        });
       } else if (e.code === 'Escape') {
         setActiveTool('none');
+        setLinkSourceUid(null);
+        linkSourceUidRef.current = null;
       }
     };
 
@@ -2581,6 +2724,30 @@ export default function App() {
             }`}
           >
             <Pipette className="w-3.5 h-3.5" aria-hidden="true" />
+          </button>
+
+          <button
+            type="button"
+            onClick={() =>
+              setActiveTool((prev) => {
+                const next = prev === 'device-link' ? 'none' : 'device-link';
+                if (next !== 'device-link') {
+                  setLinkSourceUid(null);
+                  linkSourceUidRef.current = null;
+                }
+                return next;
+              })
+            }
+            aria-pressed={activeTool === 'device-link'}
+            title={t.linkTitle}
+            aria-label={t.linkAria}
+            className={`h-7 w-7 flex items-center justify-center rounded-[2px] border transition-colors active:scale-[0.97] ${
+              activeTool === 'device-link'
+                ? 'bg-[#1f4f5c] border-[#00FFFF] text-[#d9ffff]'
+                : 'bg-[#262938] hover:bg-[#363a50] border-[#3c4059] text-[#d8dbe8]'
+            }`}
+          >
+            <Link2 className="w-3.5 h-3.5" aria-hidden="true" />
           </button>
 
           <button
@@ -2935,7 +3102,6 @@ export default function App() {
           activeGridUid={activeGridUid}
           onSelectGrid={handleSelectGrid}
           onAddGrid={handleAddGrid}
-          onAutoSplitGrids={handleAutoSplitGrids}
           autoMergeOnBridge={autoMergeOnBridge}
           onToggleAutoMergeOnBridge={() => setAutoMergeOnBridge((v) => !v)}
           onUpdateGrid={handleUpdateGrid}
@@ -2957,12 +3123,61 @@ export default function App() {
             return gridsListRef.current;
           })()}
           activeGridUid={activeGridUid}
+          activeParallaxId={activeParallaxId}
           entityProtos={entityProtoMap}
           tileProtos={tileProtoMap}
           onImportComplete={handleImportMapComplete}
           onClose={() => setMapIOMode(null)}
         />
       )}
+
+      {/* 1:1 SS14 Net#Link ™ Device Linking Modal */}
+      {index && linkModalPair && (() => {
+        const srcEnt = entitiesRef.current.find((e) => e.uid === linkModalPair.sourceUid);
+        const snkEnt = entitiesRef.current.find((e) => e.uid === linkModalPair.sinkUid);
+        const srcProto = srcEnt ? entityProtoMap.get(srcEnt.protoId) : undefined;
+        const snkProto = snkEnt ? entityProtoMap.get(snkEnt.protoId) : undefined;
+        if (!srcEnt || !snkEnt || !srcProto || !snkProto) return null;
+        const srcPortMap = new Map((index.sourcePorts ?? []).map((p) => [p.id, p]));
+        const snkPortMap = new Map((index.sinkPorts ?? []).map((p) => [p.id, p]));
+        const commitEntitiesUpdate = (nextSrc: PlacedEntity, nextSnk?: PlacedEntity) => {
+          const sIdx = entitiesRef.current.findIndex((e) => e.uid === nextSrc.uid);
+          if (sIdx >= 0) entitiesRef.current[sIdx] = nextSrc;
+          if (nextSnk) {
+            const kIdx = entitiesRef.current.findIndex((e) => e.uid === nextSnk.uid);
+            if (kIdx >= 0) entitiesRef.current[kIdx] = nextSnk;
+          }
+          rebuildEntitySpatialIndex();
+          worldVersionRef.current += 1;
+          setLinkRev((v) => v + 1);
+          scheduleSaveMap();
+          scheduleRender();
+        };
+        return (
+          <DeviceLinkModal
+            key={`${linkModalPair.sourceUid}-${linkModalPair.sinkUid}-${linkRev}`}
+            uiLang={uiLang}
+            sourceEnt={srcEnt}
+            sinkEnt={snkEnt}
+            sourceProto={srcProto}
+            sinkProto={snkProto}
+            sourcePortProtos={srcPortMap}
+            sinkPortProtos={snkPortMap}
+            onToggleLink={(srcPort, sinkPort) => {
+              const { source, added } = toggleEntityLink(srcEnt, snkEnt, srcPort, sinkPort);
+              commitEntitiesUpdate(source, added ? ensureSinkComponent(snkEnt) : undefined);
+            }}
+            onClearLinks={() => {
+              commitEntitiesUpdate(clearEntityLinks(srcEnt, snkEnt));
+            }}
+            onLinkDefaults={(defaults) => {
+              const nextSrc = applyDefaultLinks(srcEnt, snkEnt, defaults);
+              commitEntitiesUpdate(nextSrc, defaults.length > 0 ? ensureSinkComponent(snkEnt) : undefined);
+            }}
+            onClose={() => setLinkModalPair(null)}
+          />
+        );
+      })()}
 
       {/* Active Tool Status Chip (bottom-center/right, out of F5's way) */}
       <div className="fixed bottom-3 right-3 z-30 flex items-center gap-2 px-3 py-1.5 rounded-[3px] bg-[#1b1c22]/90 border border-[#383c54] backdrop-blur-md text-[11px] text-[#cfd4e8] max-w-[90vw]">
@@ -3012,6 +3227,16 @@ export default function App() {
           <span className="text-[#8dd4ff] font-medium">{t.statusCompCopy}</span>
         ) : activeTool === 'comp-apply' ? (
           <span className="text-[#91e8a1] font-medium">{t.statusCompApply}</span>
+        ) : activeTool === 'device-link' ? (
+          <span className="text-[#52e6ff] font-medium">
+            {linkSourceUid !== null
+              ? (() => {
+                  const ent = entitiesRef.current.find((e) => e.uid === linkSourceUid);
+                  const proto = ent ? entityProtoMap.get(ent.protoId) : undefined;
+                  return t.statusLinkPickSink(proto?.name ?? `#${linkSourceUid}`);
+                })()
+              : t.statusLinkPickSource}
+          </span>
         ) : (
           <span className="text-[#9fa4b8]">
             {t.statusIdle}

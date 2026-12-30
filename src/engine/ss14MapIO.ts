@@ -163,6 +163,7 @@ export interface ExportOptions {
   activeGridUid?: number; // used when category === 'Grid' to export ONLY that standalone grid (matching arrivals.yml!)
   fixGridAtmos?: boolean;
   includeMapEntity?: boolean;
+  parallaxId?: string;
   entityProtos: Map<string, EntityProto>;
   tileProtos: Map<string, TileProto>;
 }
@@ -170,6 +171,7 @@ export interface ExportOptions {
 export interface ImportResult {
   format: number;
   category: string;
+  parallaxId?: string;
   grids: SerializedGridData[];
   atmosFixed: boolean;
   stats: {
@@ -329,6 +331,15 @@ function emitYamlLines(val: unknown, indent: number, out: string[]): void {
           const [ek, ev] = entries[i];
           emitYamlKeyVal(ek, ev, indent + 2, out);
         }
+      } else if (Array.isArray(item)) {
+        if (item.length === 0) {
+          out.push(`${pad}- []`);
+        } else {
+          out.push(`${pad}- - ${emitYamlScalar(item[0])}`);
+          for (let i = 1; i < item.length; i++) {
+            out.push(`${pad}  - ${emitYamlScalar(item[i])}`);
+          }
+        }
       } else {
         out.push(`${pad}- ${emitYamlScalar(item)}`);
       }
@@ -403,6 +414,14 @@ function remapComponentUids(comp: Record<string, any>, uidRemap: Map<number, num
   }
   if (comp.type === 'Transform' && comp.parent !== undefined) {
     return { ...comp, parent: remapOne(comp.parent) };
+  }
+  if (comp.type === 'DeviceLinkSource' && isPlainObj(comp.linkedPorts)) {
+    const linkedPorts: Record<string, any> = {};
+    for (const [sinkKey, pairs] of Object.entries(comp.linkedPorts)) {
+      const remappedKey = String(remapOne(sinkKey));
+      linkedPorts[remappedKey] = pairs;
+    }
+    return { ...comp, linkedPorts };
   }
   return comp;
 }
@@ -539,6 +558,7 @@ export function exportSS14MapYaml(
 
   const allEntityEntries: Array<{
     uid: number;
+    editorUid: number;
     protoId: string;
     gridUid: number;
     x: number;
@@ -548,6 +568,8 @@ export function exportSS14MapYaml(
     color?: string;
     rawComponents?: Record<string, any>[];
   }> = [];
+
+  const editorUidRemapByGrid = new Map<number, Map<number, number>>();
 
   const allChildEntries: Array<{
     uid: number;
@@ -563,13 +585,17 @@ export function exportSS14MapYaml(
 
   for (const g of grids) {
     const gUid = gridUidMap.get(g.uid)!;
+    const gEdMap = new Map<number, number>();
+    editorUidRemapByGrid.set(gUid, gEdMap);
     totalTiles += g.tiles.size;
     totalDecals += g.decals.length;
     for (const e of g.entities) {
       const uid = nextUid++;
+      gEdMap.set(e.uid, uid);
       if (e.origUid !== undefined) origUidRemap.set(e.origUid, uid);
       allEntityEntries.push({
         uid,
+        editorUid: e.uid,
         protoId: e.protoId,
         gridUid: gUid,
         x: e.x,
@@ -639,6 +665,10 @@ export function exportSS14MapYaml(
     out.push(`    - type: GridTree`);
     out.push(`    - type: Broadphase`);
     out.push(`    - type: OccluderTree`);
+    if (options.parallaxId && options.parallaxId !== 'Default') {
+      out.push(`    - type: Parallax`);
+      out.push(`      parallax: ${emitYamlScalar(options.parallaxId)}`);
+    }
   }
 
   // Every Grid Entity
@@ -835,9 +865,13 @@ export function exportSS14MapYaml(
         out.push(`      color: '${e.color.toUpperCase()}'`);
       }
       if (e.rawComponents && e.rawComponents.length > 0) {
+        const gEdMap = editorUidRemapByGrid.get(e.gridUid);
         for (const comp of e.rawComponents) {
           if (!comp || !comp.type || comp.type === 'Transform' || comp.type === 'AtmosPipeColor') continue;
-          const remapped = remapComponentUids(comp, origUidRemap);
+          const remapped =
+            comp.type === 'DeviceLinkSource' && gEdMap
+              ? remapComponentUids(comp, gEdMap)
+              : remapComponentUids(comp, origUidRemap);
           emitYamlLines([remapped], 4, out);
         }
       }
@@ -892,6 +926,28 @@ export function importSS14MapYaml(
   let atmosTiles = 0;
 
   const entGroups = Array.isArray(doc.entities) ? doc.entities : [];
+
+  // Extract Map-level Parallax component (if present on Map entity)
+  const mapUids = new Set<number>(
+    Array.isArray(doc.maps) ? doc.maps.map((v: any) => Number(v)).filter(Number.isFinite) : []
+  );
+  let parallaxId: string | undefined;
+  for (const grp of entGroups) {
+    if (!grp || typeof grp !== 'object') continue;
+    const list = Array.isArray(grp.entities) ? grp.entities : [];
+    for (const ent of list) {
+      if (!ent || !Array.isArray(ent.components)) continue;
+      const comps = ent.components as Record<string, any>[];
+      const isMapEnt = mapUids.has(Number(ent.uid)) || comps.some((c) => c?.type === 'Map');
+      if (!isMapEnt) continue;
+      const pComp = comps.find((c) => c?.type === 'Parallax');
+      if (pComp && typeof pComp.parallax === 'string' && pComp.parallax.trim()) {
+        parallaxId = pComp.parallax.trim();
+        break;
+      }
+    }
+    if (parallaxId) break;
+  }
 
   // Pass 1: find all MapGrid entities
   for (const grp of entGroups) {
@@ -1073,6 +1129,32 @@ export function importSS14MapYaml(
     if (Number.isFinite(oc.child.origUid)) origEntToGrid.set(oc.child.origUid, ownerGrid);
   }
 
+  // Pass 3: normalize DeviceLinkSource.linkedPorts keys from original YAML UIDs -> editor entity UIDs
+  const origToEditorUid = new Map<number, number>();
+  for (const g of gridsByUid.values()) {
+    for (const e of g.entities) {
+      if (e.origUid !== undefined) origToEditorUid.set(e.origUid, e.uid);
+    }
+  }
+  for (const g of gridsByUid.values()) {
+    for (const e of g.entities) {
+      if (!e.rawComponents) continue;
+      for (const comp of e.rawComponents) {
+        if (comp?.type === 'DeviceLinkSource' && isPlainObj(comp.linkedPorts)) {
+          const normalized: Record<string, any> = {};
+          for (const [sinkOrigStr, pairs] of Object.entries(comp.linkedPorts)) {
+            const mapped = origToEditorUid.get(Number(sinkOrigStr));
+            if (mapped !== undefined) {
+              normalized[String(mapped)] = pairs;
+            }
+          }
+          if (Object.keys(normalized).length > 0) comp.linkedPorts = normalized;
+          else delete comp.linkedPorts;
+        }
+      }
+    }
+  }
+
   const grids = Array.from(gridsByUid.values());
   let totalTiles = 0;
   let totalDecals = 0;
@@ -1089,6 +1171,7 @@ export function importSS14MapYaml(
   return {
     format,
     category,
+    parallaxId,
     grids,
     atmosFixed,
     stats: {

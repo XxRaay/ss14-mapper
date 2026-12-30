@@ -11,7 +11,6 @@ import {
 } from 'lucide-react';
 import type { EntityProto, SerializedGridData, TileProto } from '../types/ss14.ts';
 import { exportSS14MapYaml, importSS14MapYaml, type ImportResult } from '../engine/ss14MapIO.ts';
-import { splitGridIntoConnectedIslands } from '../engine/gridSplit.ts';
 import { YamlHighlight } from './YamlHighlight.tsx';
 import { getMessages, type UiLang } from '../i18n.ts';
 
@@ -21,6 +20,7 @@ interface MapIOModalProps {
   onModeChange: (m: 'export' | 'import') => void;
   grids: SerializedGridData[];
   activeGridUid: number;
+  activeParallaxId?: string;
   entityProtos: Map<string, EntityProto>;
   tileProtos: Map<string, TileProto>;
   onImportComplete: (result: ImportResult) => void;
@@ -33,6 +33,7 @@ export function MapIOModal({
   onModeChange,
   grids,
   activeGridUid,
+  activeParallaxId,
   entityProtos,
   tileProtos,
   onImportComplete,
@@ -42,7 +43,6 @@ export function MapIOModal({
   const [fileName, setFileName] = useState('ss14_map.yml');
   const [category, setCategory] = useState<'Map' | 'Grid'>('Map');
   const [fixAtmosExport, setFixAtmosExport] = useState(true);
-  const [autoSplitExport, setAutoSplitExport] = useState(false);
   const [copied, setCopied] = useState(false);
 
   const [importText, setImportText] = useState('');
@@ -60,19 +60,16 @@ export function MapIOModal({
 
   const exported = useMemo(() => {
     if (mode !== 'export') return null;
-    const exportGrids =
-      category === 'Map' && autoSplitExport
-        ? splitGridIntoConnectedIslands(grids, tileProtos)
-        : grids;
-    return exportSS14MapYaml(exportGrids, {
+    return exportSS14MapYaml(grids, {
       category,
       activeGridUid,
       fixGridAtmos: fixAtmosExport,
       includeMapEntity: category === 'Map',
+      parallaxId: activeParallaxId,
       entityProtos,
       tileProtos,
     });
-  }, [mode, grids, activeGridUid, category, fixAtmosExport, autoSplitExport, entityProtos, tileProtos]);
+  }, [mode, grids, activeGridUid, category, fixAtmosExport, activeParallaxId, entityProtos, tileProtos]);
 
   const importPreview = useMemo(() => {
     if (mode !== 'import' || !importText.trim()) return { result: null as ImportResult | null, error: null as string | null };
@@ -212,17 +209,6 @@ export function MapIOModal({
                   <Wind className="w-3.5 h-3.5 text-[#52b4e9]" aria-hidden="true" />
                   <span>fixgridatmos</span>
                 </label>
-                {category === 'Map' && (
-                  <label className="flex items-center gap-1.5 text-[11px] text-[#d4d8e8] cursor-pointer" title={t.autoSplitTitle}>
-                    <input
-                      type="checkbox"
-                      checked={autoSplitExport}
-                      onChange={(e) => setAutoSplitExport(e.target.checked)}
-                      className="accent-[#3e6c45]"
-                    />
-                    <span>{t.autoSplitLabel}</span>
-                  </label>
-                )}
               </div>
 
               <div className="px-2.5 py-1.5 rounded-[2px] bg-[#13151e] border border-[#2f3347] text-[11px] font-mono-ss14 text-[#b8c0dd] flex flex-wrap gap-x-4 gap-y-1 tabular-nums">
@@ -231,6 +217,9 @@ export function MapIOModal({
                 <span>{t.statDecals} <b className="text-[#fff5ee]">{exported.stats.decals}</b></span>
                 <span>{t.statEntities} <b className="text-[#fff5ee]">{exported.stats.entities}</b></span>
                 <span>{t.statAtmos} <b className="text-[#52b4e9]">{exported.stats.atmosTiles}</b> ({exported.stats.atmosChunks} {t.statChunks})</span>
+                {category === 'Map' && activeParallaxId && (
+                  <span>{t.statParallax} <b className="text-[#c59eff]">{activeParallaxId}</b></span>
+                )}
               </div>
 
               <div className="flex-1 min-h-0 flex flex-col">
@@ -313,6 +302,9 @@ export function MapIOModal({
                   <span className="text-[#8dd4ff]">
                     Atmos: {importPreview.result.atmosFixed ? t.atmosFixed(importPreview.result.stats.atmosTiles) : importPreview.result.stats.hadAtmos ? t.atmosOk(importPreview.result.stats.atmosTiles) : t.atmosMissing}
                   </span>
+                  {importPreview.result.parallaxId && (
+                    <span>{t.statParallax} <b className="text-[#c59eff]">{importPreview.result.parallaxId}</b></span>
+                  )}
                 </div>
               )}
 

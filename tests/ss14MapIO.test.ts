@@ -320,6 +320,68 @@ entities:
     assert.ok(exp.yaml.includes('parent: 4')); // remapped LockerBase uid!
   });
 
+  it('exports and imports Map-level Parallax component matching SS14 ParallaxComponent', () => {
+    const grid: SerializedGridData = {
+      uid: 2,
+      name: 'TestStation',
+      offsetX: 0,
+      offsetY: 0,
+      isShuttle: false,
+      hasAtmos: false,
+      visible: true,
+      tiles: new Map<string, PlacedTile>([['0,0', { id: 'FloorSteel', variant: 0 }]]),
+      decals: [],
+      entities: [],
+    };
+
+    // Custom parallax written on Map entity
+    const expCustom = exportSS14MapYaml([grid], {
+      category: 'Map',
+      parallaxId: 'PlasmaStation',
+      fixGridAtmos: false,
+      entityProtos,
+      tileProtos,
+    });
+    assert.ok(expCustom.yaml.includes('- type: Parallax\n      parallax: PlasmaStation'));
+    const reCustom = importSS14MapYaml(expCustom.yaml, { entityProtos, tileProtos, fixGridAtmos: false });
+    assert.equal(reCustom.parallaxId, 'PlasmaStation');
+
+    // Blank parallax must still be emitted explicitly (overrides Default)
+    const expBlank = exportSS14MapYaml([grid], {
+      category: 'Map',
+      parallaxId: 'Blank',
+      fixGridAtmos: false,
+      entityProtos,
+      tileProtos,
+    });
+    assert.ok(expBlank.yaml.includes('- type: Parallax\n      parallax: Blank'));
+    const reBlank = importSS14MapYaml(expBlank.yaml, { entityProtos, tileProtos, fixGridAtmos: false });
+    assert.equal(reBlank.parallaxId, 'Blank');
+
+    // Default parallax is omitted (SS14 fallback is "Default")
+    const expDefault = exportSS14MapYaml([grid], {
+      category: 'Map',
+      parallaxId: 'Default',
+      fixGridAtmos: false,
+      entityProtos,
+      tileProtos,
+    });
+    assert.ok(!expDefault.yaml.includes('type: Parallax'));
+    const reDefault = importSS14MapYaml(expDefault.yaml, { entityProtos, tileProtos, fixGridAtmos: false });
+    assert.equal(reDefault.parallaxId, undefined);
+
+    // Standalone Grid export has no Map entity, so Parallax must NOT be emitted
+    const expGrid = exportSS14MapYaml([grid], {
+      category: 'Grid',
+      activeGridUid: 2,
+      parallaxId: 'PlasmaStation',
+      fixGridAtmos: false,
+      entityProtos,
+      tileProtos,
+    });
+    assert.ok(!expGrid.yaml.includes('type: Parallax'));
+  });
+
   it('throws on invalid YAML and warns when no MapGrid exists', () => {
     assert.throws(() => importSS14MapYaml('', { entityProtos, tileProtos }));
     const res = importSS14MapYaml('meta:\n  format: 7\nentities: []\n', { entityProtos, tileProtos });
@@ -328,6 +390,12 @@ entities:
   });
 
   const ss14Root = process.env.SS14_ROOT || '';
+  const plasmaPath = ss14Root ? `${ss14Root}/Resources/Maps/plasma.yml` : '';
+  it('reads real SS14 map parallax from plasma.yml', { skip: !plasmaPath || !fs.existsSync(plasmaPath) }, () => {
+    const raw = fs.readFileSync(plasmaPath, 'utf8');
+    const imp = importSS14MapYaml(raw, { entityProtos, tileProtos, fixGridAtmos: false });
+    assert.equal(imp.parallaxId, 'PlasmaStation');
+  });
   for (const rel of [
     'Resources/Maps/Test/floor3x3.yml',
     'Resources/Maps/Test/Atmospherics/tile_atmosphere_test_room.yml',

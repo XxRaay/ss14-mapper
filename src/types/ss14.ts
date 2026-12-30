@@ -36,6 +36,13 @@ export interface PointLightDef {
   offset?: [number, number];
 }
 
+export interface DevicePortProto {
+  id: string;
+  name: string;
+  description?: string;
+  defaultLinks?: string[];
+}
+
 export interface EntityProto {
   id: string;
   name: string;
@@ -56,6 +63,8 @@ export interface EntityProto {
   iconColor?: string;
   iconSmooth?: IconSmoothDef;
   cableVis?: CableVisualizerDef;
+  sourcePorts?: string[]; // DeviceLinkSourceComponent.ports
+  sinkPorts?: string[]; // DeviceLinkSinkComponent.ports
   replacementKey?: string;
   placementMode: string;
   placementSnap: string[];
@@ -163,6 +172,8 @@ export interface SS14IndexPayload {
   palettes: ColorPaletteDef[];
   parallax: ParallaxConfigLayer[];
   parallaxes?: ParallaxProto[];
+  sourcePorts?: DevicePortProto[];
+  sinkPorts?: DevicePortProto[];
 }
 
 export interface RsiStateMeta {
@@ -311,4 +322,5 @@ export type ActiveTool =
   | 'select'
   | 'paste'
   | 'comp-copy'
-  | 'comp-apply';
+  | 'comp-apply'
+  | 'device-link';
