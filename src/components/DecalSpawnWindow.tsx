@@ -16,7 +16,7 @@ const DECAL_CATEGORY_KEYS = [
   'dirty',
   'flora',
   'crayons',
-  'imperial',
+  'other',
 ] as const;
 
 function splitColor(hex: string): { rgb: string; alpha: number } {
@@ -99,12 +99,24 @@ export function DecalSpawnWindow({
 
   const { rgb, alpha } = splitColor(decalColor);
 
+  const { visibleCategories, effectiveCategory } = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const d of decals) {
+      counts.set(d.category, (counts.get(d.category) ?? 0) + 1);
+    }
+    const visible = DECAL_CATEGORY_KEYS.filter(
+      (key) => key === 'fav' || key === 'all' || (counts.get(key) ?? 0) > 0
+    );
+    const active = visible.includes(category as (typeof DECAL_CATEGORY_KEYS)[number]) ? category : 'all';
+    return { visibleCategories: visible, effectiveCategory: active };
+  }, [decals, category]);
+
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase();
     return decals.filter((d) => {
-      if (!q && category === 'fav') {
+      if (!q && effectiveCategory === 'fav') {
         if (!favorites.has(d.id)) return false;
-      } else if (!q && category !== 'all' && d.category !== category) {
+      } else if (!q && effectiveCategory !== 'all' && d.category !== effectiveCategory) {
         return false;
       }
       if (q) {
@@ -117,7 +129,7 @@ export function DecalSpawnWindow({
       }
       return true;
     });
-  }, [decals, query, category, favorites]);
+  }, [decals, query, effectiveCategory, favorites]);
 
   const activePalette = useMemo(
     () => palettes.find((p) => p.id === activePaletteId) ?? palettes[0] ?? null,
@@ -185,8 +197,8 @@ export function DecalSpawnWindow({
 
       {/* Category tabs */}
       <div className="px-2 py-1.5 border-b border-[#2e3144] flex flex-wrap gap-1 shrink-0 bg-[#17181f]">
-        {DECAL_CATEGORY_KEYS.map((key) => {
-          const active = category === key && !query.trim();
+        {visibleCategories.map((key) => {
+          const active = effectiveCategory === key && !query.trim();
           return (
             <button
               key={key}

@@ -187,7 +187,7 @@ const RU = {
     dirty: 'Грязь',
     flora: 'Флора',
     crayons: 'Мелки',
-    imperial: 'Imperial',
+    other: 'Прочее',
   } as Record<string, string>,
   // F9 Tools Window
   winTools: 'Инструменты',
@@ -526,7 +526,7 @@ const EN: typeof RU = {
     dirty: 'Dirty',
     flora: 'Flora',
     crayons: 'Crayons',
-    imperial: 'Imperial',
+    other: 'Other',
   },
   // F9 Tools Window
   winTools: 'Mapping Tools',

@@ -256,7 +256,6 @@ function classifyDecal(folder: string, fileBase: string, id: string, tags: strin
   const fb = fileBase.toLowerCase();
   const lowId = id.toLowerCase();
   const tagSet = new Set(tags.map((t) => t.toLowerCase()));
-  if (f.includes('imperial') || fb.includes('imperial') || fb.includes('decals_ru')) return 'imperial';
   if (tagSet.has('overlay') || f.includes('overlays') || fb.includes('grayscale') || fb.includes('markup')) return 'overlay';
   if (fb.includes('crayon')) return 'crayons';
   if (fb.includes('flora') || tagSet.has('flora') || fb.includes('rock') || fb.includes('planet')) return 'flora';
@@ -601,7 +600,7 @@ export class SS14Repository {
       try {
         const cached = JSON.parse(fs.readFileSync(this.cachePath, 'utf-8')) as SS14IndexPayload;
         if (
-          cached.cacheVersion === 10 &&
+          cached.cacheVersion === 11 &&
           cached.ss14Root === this.ss14Root &&
           cached.locale === this.locale &&
           cached.entities?.length > 100 &&
@@ -1064,7 +1063,7 @@ export class SS14Repository {
     }
 
     const payload: SS14IndexPayload = {
-      cacheVersion: 10,
+      cacheVersion: 11,
       ss14Root: this.ss14Root,
       locale: this.locale,
       loadedAt: new Date().toISOString(),

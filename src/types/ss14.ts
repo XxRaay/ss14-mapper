@@ -98,7 +98,7 @@ export interface TileProto {
 
 export interface DecalProto {
   id: string;
-  category: string; // 'markings' | 'overlay' | 'tiles' | 'stairs' | 'lettering' | 'dirty' | 'flora' | 'crayons' | 'imperial' | 'other'
+  category: string; // 'markings' | 'overlay' | 'tiles' | 'stairs' | 'lettering' | 'dirty' | 'flora' | 'crayons' | 'other'
   folder: string;
   tags: string[];
   spritePath?: string; // e.g. "Decals/markings.rsi" or direct png
