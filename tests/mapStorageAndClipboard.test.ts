@@ -141,3 +141,112 @@ describe('SS14Repository path traversal hardening', () => {
     }
   });
 });
+
+describe('SS14Repository modern IconSmooth & YAML flow indentation', () => {
+  it('parses Corvax/upstream IconSmooth.states tags and multiline flow masks', () => {
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'ss14-loader-smooth-'));
+    try {
+      const protoDir = path.join(tmpRoot, 'Resources', 'Prototypes', 'Entities', 'Structures', 'Walls');
+      fs.mkdirSync(protoDir, { recursive: true });
+      fs.mkdirSync(path.join(tmpRoot, 'Resources', 'Textures'), { recursive: true });
+      fs.writeFileSync(
+        path.join(protoDir, 'walls.yml'),
+        [
+          '- type: entity',
+          '  id: WallTestCardinal',
+          '  name: test cardinal wall',
+          '  components:',
+          '  - type: Sprite',
+          '    sprite: Structures/Walls/solid.rsi',
+          '  - type: IconSmooth',
+          '    key: walls',
+          '    states:',
+          '    - !type:CardinalCornerSpriteSmoothing',
+          '      mask: [ walls ]',
+          '      altMask: [',
+          '        windows,',
+          '        walls-marble,',
+          '      ]',
+          '      base: wall',
+          '- type: entity',
+          '  id: WallTestDiag',
+          '  name: test diag wall',
+          '  components:',
+          '  - type: Sprite',
+          '    sprite: Structures/Walls/shuttle-diagonal.rsi',
+          '  - type: IconSmooth',
+          '    key: walls',
+          '    states:',
+          '    - !type:DiagonalSpriteSmoothing',
+          '      mask: [ walls, windows ]',
+          '      base: state',
+          '- type: entity',
+          '  id: PuddleTestDir',
+          '  name: test dir puddle',
+          '  components:',
+          '  - type: Sprite',
+          '    sprite: Fluids/puddle.rsi',
+          '  - type: IconSmooth',
+          '    key: puddles',
+          '    states:',
+          '    - !type:DirectionSpriteSmoothing',
+          '      mask: [ walls, puddles ]',
+          '      base: splat',
+          '- type: entity',
+          '  id: FoamTestEdge',
+          '  name: test edge foam',
+          '  components:',
+          '  - type: Sprite',
+          '    sprite: Effects/foam.rsi',
+          '  - type: IconSmooth',
+          '    key: foam',
+          '    states:',
+          '    - !type:EdgeSpriteSmoothing',
+          '      mask: [ foam, walls ]',
+          '      base: foam-',
+          '- type: entity',
+          '  id: AirlockTestKeyOnly',
+          '  name: test key-only airlock',
+          '  components:',
+          '  - type: Sprite',
+          '    sprite: Structures/Doors/Airlocks/Standard/airlock-external.rsi',
+          '  - type: IconSmooth',
+          '    key: doors',
+          '',
+        ].join('\n')
+      );
+
+      const repo = new SS14Repository(tmpRoot, 'en-US', tmpRoot);
+      const idx = repo.getIndex(true);
+      assert.equal(idx.stats.errors, 0);
+
+      const cardinal = idx.entities.find((e) => e.id === 'WallTestCardinal');
+      assert.deepEqual(cardinal?.iconSmooth, {
+        mode: 'Corners',
+        key: 'walls',
+        additionalKeys: ['windows', 'walls-marble'],
+        base: 'wall',
+        shader: undefined,
+        cornerStyle: 'cardinal',
+      });
+
+      const diag = idx.entities.find((e) => e.id === 'WallTestDiag');
+      assert.equal(diag?.iconSmooth?.mode, 'Diagonal');
+      assert.equal(diag?.iconSmooth?.base, 'state');
+
+      const dir = idx.entities.find((e) => e.id === 'PuddleTestDir');
+      assert.equal(dir?.iconSmooth?.mode, 'CardinalFlags');
+      assert.equal(dir?.iconSmooth?.base, 'splat');
+
+      const edge = idx.entities.find((e) => e.id === 'FoamTestEdge');
+      assert.equal(edge?.iconSmooth?.mode, 'NoSprite');
+      assert.equal(edge?.iconSmooth?.base, 'foam-');
+
+      const airlock = idx.entities.find((e) => e.id === 'AirlockTestKeyOnly');
+      assert.equal(airlock?.iconSmooth?.mode, 'NoSprite');
+      assert.equal(airlock?.iconSmooth?.key, 'doors');
+    } finally {
+      fs.rmSync(tmpRoot, { recursive: true, force: true });
+    }
+  });
+});

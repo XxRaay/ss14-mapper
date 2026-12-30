@@ -91,4 +91,43 @@ describe('IconSmooth & rotationIndexToRsiDir', () => {
     // Only East connects -> NE=CW(4), SE=CCW(1)
     assert.deepEqual(calculateCornerFill(rwall, 0, 0, 0, lookup), [4, 0, 0, 1]);
   });
+
+  it('supports Corvax/upstream cw1 (CornerSpriteSmoothing) with swapped 1 <-> 4 bits', () => {
+    const gold: EntityProto = {
+      ...wall,
+      id: 'WallGold',
+      iconSmooth: { key: 'walls', additionalKeys: [], mode: 'Corners', base: 'gold', cornerStyle: 'cw1' },
+    };
+    const ents: PlacedEntity[] = [
+      { uid: 1, protoId: 'WallGold', x: 0, y: 0, rotation: 0 },
+      { uid: 2, protoId: 'WallGold', x: 0, y: 1, rotation: 0 }, // N
+      { uid: 3, protoId: 'WallGold', x: 1, y: 0, rotation: 0 }, // E
+    ];
+    // N+E with CW=1, CCW=4 -> NE=CW|CCW=5, NW=CW=1, SW=0, SE=CCW=4
+    assert.deepEqual(calculateCornerFill(gold, 0, 0, 0, makeLookup(ents, [gold])), [5, 1, 0, 4]);
+  });
+
+  it('supports Corvax/upstream cardinal (CardinalCornerSpriteSmoothing) state mapping', () => {
+    const solid: EntityProto = {
+      ...wall,
+      id: 'WallSolid',
+      iconSmooth: { key: 'walls', additionalKeys: [], mode: 'Corners', base: 'wall', cornerStyle: 'cardinal' },
+    };
+    const ents: PlacedEntity[] = [
+      { uid: 1, protoId: 'WallSolid', x: 0, y: 0, rotation: 0 },
+      { uid: 2, protoId: 'WallSolid', x: 0, y: 1, rotation: 0 }, // N
+      { uid: 3, protoId: 'WallSolid', x: 1, y: 0, rotation: 0 }, // E
+    ];
+    // N+E (no NE): NE=inner(5), NW=cw(1), SW=outer(0), SE=ccw(2)
+    assert.deepEqual(calculateCornerFill(solid, 0, 0, 0, makeLookup(ents, [solid])), [5, 1, 0, 2]);
+    // Surrounded on all 8 sides -> [6, 6, 6, 6]
+    const all: PlacedEntity[] = [];
+    let uid = 1;
+    for (let y = -1; y <= 1; y++) {
+      for (let x = -1; x <= 1; x++) {
+        all.push({ uid: uid++, protoId: 'WallSolid', x, y, rotation: 0 });
+      }
+    }
+    assert.deepEqual(calculateCornerFill(solid, 0, 0, 0, makeLookup(all, [solid])), [6, 6, 6, 6]);
+  });
 });

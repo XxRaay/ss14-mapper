@@ -244,7 +244,7 @@ export function ss14VitePlugin(): Plugin {
         sendJson(404, { error: 'meta.json not found', path: rsiPath });
         return;
       }
-      sendJson(200, meta, 'public, max-age=3600');
+      sendJson(200, meta, 'no-store');
       return;
     }
 
@@ -271,7 +271,7 @@ export function ss14VitePlugin(): Plugin {
               ? 'application/json'
               : 'application/octet-stream';
       res.setHeader('Content-Type', mime);
-      res.setHeader('Cache-Control', 'public, max-age=86400');
+      res.setHeader('Cache-Control', 'no-store');
       fs.createReadStream(full).pipe(res);
       return;
     }

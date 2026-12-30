@@ -19,6 +19,12 @@ export interface IconSmoothDef {
   additionalKeys: string[];
   base: string;
   shader?: string;
+  /** Bit/state convention for `Corners` mode:
+   * - `'legacy'` (default): CCW=1, DIAG=2, CW=4 (older SS14 / Goob / Frontier)
+   * - `'cw1'`: CW=1, DIAG=2, CCW=4 (Corvax / upstream `CornerSpriteSmoothing`)
+   * - `'cardinal'`: 0=outer, 1=cw, 2=ccw, 5=inner, 6=fill (Corvax / upstream `CardinalCornerSpriteSmoothing`)
+   */
+  cornerStyle?: 'legacy' | 'cw1' | 'cardinal';
 }
 
 export interface CableVisualizerDef {

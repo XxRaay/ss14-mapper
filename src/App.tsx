@@ -992,6 +992,7 @@ export default function App() {
         }
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
         const payload = (await res.json()) as SS14IndexPayload;
+        spriteCache.setAssetScope(`${payload.ss14Root}|${payload.locale}|${payload.loadedAt}`);
         const allP = payload.parallaxes ?? [];
         const savedId = (() => {
           try {

@@ -131,11 +131,72 @@ function normalizeTexPath(raw: unknown): string | undefined {
   return p;
 }
 
+function fixFlowSequenceIndentation(text: string): string {
+  const lines = text.split(/\r?\n/);
+  const stack: number[] = [];
+
+  for (let i = 0; i < lines.length; i++) {
+    let line = lines[i];
+    const trimmed = line.trimStart();
+    if (stack.length > 0 && trimmed.length > 0 && !trimmed.startsWith('#')) {
+      const lead = line.length - trimmed.length;
+      const minIndent = stack[stack.length - 1] + 2;
+      if (lead < minIndent) {
+        line = ' '.repeat(minIndent) + trimmed;
+        lines[i] = line;
+      }
+    }
+
+    // Track unclosed [ ... ] flow sequences outside strings and comments
+    let inSingle = false;
+    let inDouble = false;
+    let escaped = false;
+    const keyLead = line.length - line.trimStart().length;
+    for (let j = 0; j < line.length; j++) {
+      const ch = line[j];
+      if (escaped) {
+        escaped = false;
+        continue;
+      }
+      if (inDouble && ch === '\\') {
+        escaped = true;
+        continue;
+      }
+      if (ch === "'" && !inDouble) {
+        inSingle = !inSingle;
+        continue;
+      }
+      if (ch === '"' && !inSingle) {
+        inDouble = !inDouble;
+        continue;
+      }
+      if (inSingle || inDouble) continue;
+      if (ch === '#') break;
+      if (ch === '[') {
+        stack.push(keyLead);
+      } else if (ch === ']' && stack.length > 0) {
+        stack.pop();
+      }
+    }
+  }
+
+  return lines.join('\n');
+}
+
 function preprocessSS14Yaml(text: string): string {
   // Strip BOM
   let out = text.charCodeAt(0) === 0xfeff ? text.slice(1) : text;
+  // Preserve newer upstream SS14 / Corvax IconSmooth.states smoothing type tags before stripping !type:
+  out = out.replace(
+    /^(\s*-\s*)!type:((?:Corner|CardinalCorner|Diagonal|Edge|Direction)SpriteSmoothing)\s*(?:#.*)?$/gm,
+    '$1__smoothType: $2'
+  );
   // Remove SS14 custom YAML tags like !type:PhysShapeAabb, !type:DamageTrigger, including after list `- `, `key: `, and `&anchor `
   out = out.replace(/(^|\s)!type:[\w.+-]+(?=\s|$|\{|\}|\[|\])/gm, '$1');
+  // Fix multi-line flow sequences like `altMask: [\n  a,\n]` where js-yaml rejects `]` aligned with the key
+  if (out.includes('[\n') || out.includes('[\r\n')) {
+    out = fixFlowSequenceIndentation(out);
+  }
   return out;
 }
 
@@ -604,7 +665,7 @@ export class SS14Repository {
       try {
         const cached = JSON.parse(fs.readFileSync(this.cachePath, 'utf-8')) as SS14IndexPayload;
         if (
-          cached.cacheVersion === 14 &&
+          cached.cacheVersion === 16 &&
           cached.ss14Root === this.ss14Root &&
           cached.locale === this.locale &&
           cached.entities?.length > 100 &&
@@ -941,21 +1002,60 @@ export class SS14Repository {
 
       let iconSmooth: IconSmoothDef | undefined;
       if (smoothComp) {
-        const modeRaw = String(smoothComp.mode ?? 'Corners');
-        const mode: SmoothMode =
-          modeRaw === 'CardinalFlags' || modeRaw === 'Diagonal' || modeRaw === 'NoSprite'
-            ? modeRaw
-            : 'Corners';
-        const additionalKeys = Array.isArray(smoothComp.additionalKeys)
-          ? smoothComp.additionalKeys.map(String)
-          : [];
-        iconSmooth = {
-          mode,
-          key: typeof smoothComp.key === 'string' ? smoothComp.key : null,
-          additionalKeys,
-          base: typeof smoothComp.base === 'string' ? smoothComp.base : '',
-          shader: typeof smoothComp.shader === 'string' ? smoothComp.shader : undefined,
-        };
+        const key = typeof smoothComp.key === 'string' ? smoothComp.key : null;
+        const shader = typeof smoothComp.shader === 'string' ? smoothComp.shader : undefined;
+        const states = Array.isArray(smoothComp.states) ? smoothComp.states : null;
+        const stateEntry = states?.find((st: unknown) => st && typeof st === 'object') as Record<string, any> | undefined;
+
+        if (stateEntry) {
+          const stType = String(stateEntry.__smoothType ?? '');
+          const mode: SmoothMode =
+            stType === 'DiagonalSpriteSmoothing'
+              ? 'Diagonal'
+              : stType === 'DirectionSpriteSmoothing'
+                ? 'CardinalFlags'
+                : stType === 'EdgeSpriteSmoothing'
+                  ? 'NoSprite'
+                  : 'Corners';
+          const cornerStyle =
+            stType === 'CardinalCornerSpriteSmoothing'
+              ? 'cardinal'
+              : stType === 'CornerSpriteSmoothing'
+                ? 'cw1'
+                : undefined;
+          const maskKeys = Array.isArray(stateEntry.mask) ? stateEntry.mask.map(String) : [];
+          const altMaskKeys = Array.isArray(stateEntry.altMask) ? stateEntry.altMask.map(String) : [];
+          const additionalKeys = Array.from(new Set([...maskKeys, ...altMaskKeys])).filter((k) => k !== key);
+          iconSmooth = {
+            mode,
+            key,
+            additionalKeys,
+            base: typeof stateEntry.base === 'string' ? stateEntry.base : '',
+            shader,
+            ...(cornerStyle ? { cornerStyle } : {}),
+          };
+        } else {
+          const base = typeof smoothComp.base === 'string' ? smoothComp.base : '';
+          const modeRaw = smoothComp.mode
+            ? String(smoothComp.mode)
+            : base
+              ? 'Corners'
+              : 'NoSprite';
+          const mode: SmoothMode =
+            modeRaw === 'CardinalFlags' || modeRaw === 'Diagonal' || modeRaw === 'NoSprite'
+              ? modeRaw
+              : 'Corners';
+          const additionalKeys = Array.isArray(smoothComp.additionalKeys)
+            ? smoothComp.additionalKeys.map(String)
+            : [];
+          iconSmooth = {
+            mode,
+            key,
+            additionalKeys,
+            base,
+            shader,
+          };
+        }
       }
 
       let cableVis = undefined;
@@ -1149,7 +1249,7 @@ export class SS14Repository {
     }
 
     const payload: SS14IndexPayload = {
-      cacheVersion: 14,
+      cacheVersion: 16,
       ss14Root: this.ss14Root,
       locale: this.locale,
       loadedAt: new Date().toISOString(),

@@ -115,26 +115,43 @@ export function calculateCornerFill(
   let cornerSW = CORNER_NONE;
   let cornerNW = CORNER_NONE;
 
-  if (n) {
-    cornerNE |= CORNER_CCW;
-    cornerNW |= CORNER_CW;
+  const style = smooth.cornerStyle ?? 'legacy';
+  if (style === 'cardinal') {
+    const mapCardinal = (cw: boolean, ccw: boolean, diag: boolean): number => {
+      if (!cw && !ccw) return 0;
+      if (cw && ccw) return diag ? 6 : 5;
+      return cw ? 1 : 2;
+    };
+    cornerSE = mapCardinal(s, e, se);
+    cornerNE = mapCardinal(e, n, ne);
+    cornerNW = mapCardinal(n, w, nw);
+    cornerSW = mapCardinal(w, s, sw);
+  } else {
+    // Legacy SS14: CCW=1, DIAG=2, CW=4. Upstream/Corvax CornerSpriteSmoothing swaps 1 <-> 4.
+    const bitCCW = style === 'cw1' ? CORNER_CW : CORNER_CCW;
+    const bitCW = style === 'cw1' ? CORNER_CCW : CORNER_CW;
+
+    if (n) {
+      cornerNE |= bitCCW;
+      cornerNW |= bitCW;
+    }
+    if (ne) cornerNE |= CORNER_DIAG;
+    if (e) {
+      cornerNE |= bitCW;
+      cornerSE |= bitCCW;
+    }
+    if (se) cornerSE |= CORNER_DIAG;
+    if (s) {
+      cornerSE |= bitCW;
+      cornerSW |= bitCCW;
+    }
+    if (sw) cornerSW |= CORNER_DIAG;
+    if (w) {
+      cornerSW |= bitCW;
+      cornerNW |= bitCCW;
+    }
+    if (nw) cornerNW |= CORNER_DIAG;
   }
-  if (ne) cornerNE |= CORNER_DIAG;
-  if (e) {
-    cornerNE |= CORNER_CW;
-    cornerSE |= CORNER_CCW;
-  }
-  if (se) cornerSE |= CORNER_DIAG;
-  if (s) {
-    cornerSE |= CORNER_CW;
-    cornerSW |= CORNER_CCW;
-  }
-  if (sw) cornerSW |= CORNER_DIAG;
-  if (w) {
-    cornerSW |= CORNER_CW;
-    cornerNW |= CORNER_CCW;
-  }
-  if (nw) cornerNW |= CORNER_DIAG;
 
   // Rotate tuple matching IconSmoothSystem.cs lines 476-486 (0=South, 1=West, 2=North, 3=East)
   switch (((rotIdx % 4) + 4) % 4) {

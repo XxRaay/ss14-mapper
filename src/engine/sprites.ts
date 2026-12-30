@@ -60,6 +60,30 @@ class SpriteCacheManager {
   private metaStateMapCache = new Map<string, Map<string, RsiStateMeta>>();
   private onAssetLoadedListeners = new Set<() => void>();
   private notifyScheduled = false;
+  private assetScope = '';
+
+  /**
+   * Scope texture and RSI meta URLs to the active SS14 repository/load so switching
+   * forks never reuses stale in-memory or browser-cached textures/meta.json.
+   */
+  setAssetScope(rawKey: string) {
+    let h = 2166136261;
+    for (let i = 0; i < rawKey.length; i++) {
+      h ^= rawKey.charCodeAt(i);
+      h = Math.imul(h, 16777619);
+    }
+    const nextScope = (h >>> 0).toString(36);
+    if (nextScope === this.assetScope) return;
+    this.assetScope = nextScope;
+    this.images.clear();
+    this.loadingImages.clear();
+    this.metas.clear();
+    this.loadingMetas.clear();
+    this.tintedFrames.clear();
+    this.frameRectCache.clear();
+    this.metaStateMapCache.clear();
+    this.scheduleNotify();
+  }
 
   onAssetLoaded(fn: () => void): () => void {
     this.onAssetLoadedListeners.add(fn);
@@ -96,7 +120,8 @@ class SpriteCacheManager {
 
   getTextureUrl(relPath: string): string {
     const clean = relPath.replace(/\\/g, '/').replace(/^\/+/, '');
-    return `/api/tex/${clean.split('/').map(encodeURIComponent).join('/')}`;
+    const base = `/api/tex/${clean.split('/').map(encodeURIComponent).join('/')}`;
+    return this.assetScope ? `${base}?v=${encodeURIComponent(this.assetScope)}` : base;
   }
 
   getImage(relPath: string): LoadedImage | null {
@@ -105,20 +130,25 @@ class SpriteCacheManager {
     if (cached) return cached;
 
     if (!this.loadingImages.has(clean)) {
+      const scope = this.assetScope;
       const p = new Promise<LoadedImage>((resolve) => {
         const img = new Image();
         img.decoding = 'async';
         img.onload = () => {
           const entry = { img, ok: true, failed: false };
-          this.images.set(clean, entry);
-          this.loadingImages.delete(clean);
-          this.scheduleNotify();
+          if (this.assetScope === scope) {
+            this.images.set(clean, entry);
+            this.loadingImages.delete(clean);
+            this.scheduleNotify();
+          }
           resolve(entry);
         };
         img.onerror = () => {
           const entry = { img, ok: false, failed: true };
-          this.images.set(clean, entry);
-          this.loadingImages.delete(clean);
+          if (this.assetScope === scope) {
+            this.images.set(clean, entry);
+            this.loadingImages.delete(clean);
+          }
           resolve(entry);
         };
         img.src = this.getTextureUrl(clean);
@@ -133,18 +163,22 @@ class SpriteCacheManager {
     if (this.metas.has(clean)) return this.metas.get(clean);
 
     if (!this.loadingMetas.has(clean)) {
-      const p = fetch(`/api/rsi-meta?path=${encodeURIComponent(clean)}`)
+      const scope = this.assetScope;
+      const metaUrl = `/api/rsi-meta?path=${encodeURIComponent(clean)}${scope ? `&v=${encodeURIComponent(scope)}` : ''}`;
+      const p = fetch(metaUrl)
         .then((r) => (r.ok ? (r.json() as Promise<RsiMeta>) : null))
         .catch(() => null)
         .then((meta) => {
-          this.metas.set(clean, meta);
-          if (meta?.states?.length) {
-            const sm = new Map<string, RsiStateMeta>();
-            for (const s of meta.states) sm.set(s.name, s);
-            this.metaStateMapCache.set(clean, sm);
+          if (this.assetScope === scope) {
+            this.metas.set(clean, meta);
+            if (meta?.states?.length) {
+              const sm = new Map<string, RsiStateMeta>();
+              for (const s of meta.states) sm.set(s.name, s);
+              this.metaStateMapCache.set(clean, sm);
+            }
+            this.loadingMetas.delete(clean);
+            this.scheduleNotify();
           }
-          this.loadingMetas.delete(clean);
-          this.scheduleNotify();
           return meta;
         });
       this.loadingMetas.set(clean, p);
