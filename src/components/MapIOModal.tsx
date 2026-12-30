@@ -42,7 +42,7 @@ export function MapIOModal({
   const [fileName, setFileName] = useState('ss14_map.yml');
   const [category, setCategory] = useState<'Map' | 'Grid'>('Map');
   const [fixAtmosExport, setFixAtmosExport] = useState(true);
-  const [autoSplitExport, setAutoSplitExport] = useState(true);
+  const [autoSplitExport, setAutoSplitExport] = useState(false);
   const [copied, setCopied] = useState(false);
 
   const [importText, setImportText] = useState('');

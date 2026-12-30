@@ -1090,6 +1090,7 @@ export default function App() {
         if (ent) {
           ent.protoId = direction === 'undo' ? op.prevProtoId : op.nextProtoId;
           ent.rotation = direction === 'undo' ? op.prevRot : op.nextRot;
+          ent.rawRotRad = undefined;
           if (direction === 'undo' && op.prevColor !== undefined) ent.color = op.prevColor;
           else if (direction === 'redo' && op.nextColor !== undefined) ent.color = op.nextColor;
         }
@@ -1218,6 +1219,7 @@ export default function App() {
             });
             ent.protoId = shape.protoId;
             ent.rotation = shape.rotation;
+            ent.rawRotRad = undefined;
           }
         }
       }
@@ -1287,6 +1289,7 @@ export default function App() {
       if (sameSpot) {
         if (!isDrag && (sameSpot.rotation !== s.rotation || (effColor && sameSpot.color !== effColor))) {
           sameSpot.rotation = s.rotation;
+          sameSpot.rawRotRad = undefined;
           if (effColor) sameSpot.color = effColor;
           scheduleRender();
         }
@@ -1750,7 +1753,10 @@ export default function App() {
         const prevProtoId = best.protoId;
         const prevRot = best.rotation;
         const prevColor = best.color;
-        if (mask.rotation) best.rotation = cc.rotation;
+        if (mask.rotation) {
+          best.rotation = cc.rotation;
+          best.rawRotRad = undefined;
+        }
         if (mask.color && cc.color) best.color = cc.color;
         if (mask.layerOrZ && cc.pipeLayer !== undefined) {
           const ep = s.entityProtoMap.get(best.protoId);

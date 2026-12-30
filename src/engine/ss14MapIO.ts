@@ -4,6 +4,7 @@ import type {
   PlacedDecal,
   PlacedEntity,
   PlacedTile,
+  PreservedChildEntity,
   SerializedGridData,
   TileProto,
 } from '../types/ss14.ts';
@@ -233,10 +234,177 @@ function modPos(a: number, b: number): number {
   return ((a % b) + b) % b;
 }
 
+const STANDARD_GRID_COMPS = new Set([
+  'MetaData',
+  'Transform',
+  'MapGrid',
+  'Broadphase',
+  'Physics',
+  'Fixtures',
+  'OccluderTree',
+  'SpreaderGrid',
+  'Shuttle',
+  'ImplicitRoof',
+  'GridPathfinding',
+  'Gravity',
+  'DecalGrid',
+  'GridAtmosphere',
+  'GasTileOverlay',
+  'RadiationGridResistance',
+]);
+
 function preprocessSS14MapYaml(text: string): string {
-  let out = text.charCodeAt(0) === 0xfeff ? text.slice(1) : text;
-  out = out.replace(/(^|\s)!type:[\w.+-]+(?=\s|$|\{|\}|\[|\])/gm, '$1');
-  return out;
+  const clean = text.charCodeAt(0) === 0xfeff ? text.slice(1) : text;
+  const lines = clean.split(/\r?\n/);
+  const out: string[] = [];
+
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    // Preserve mapping-value `!type:Tag` lines like `docking46345: !type:WeldJoint`
+    const m = line.match(/^(\s*)((?:-\s+)?[^:#\n]+:\s*)!type:([\w.+-]+)\s*$/);
+    if (m) {
+      const nextLine = lines[i + 1] ?? '';
+      const nextIndent = nextLine.match(/^(\s*)/)?.[1].length ?? 0;
+      const baseIndent = m[1].length + (m[2].startsWith('- ') ? 2 : 0);
+      out.push(`${m[1]}${m[2]}`);
+      if (nextLine.trim() && nextIndent > baseIndent && !nextLine.trimStart().startsWith('- ')) {
+        out.push(`${' '.repeat(nextIndent)}__ss14Type: '!type:${m[3]}'`);
+      }
+      continue;
+    }
+    // Fallback: strip inline `!type:...` tags safely so js-yaml parses without error
+    out.push(line.replace(/(^|\s)!type:[\w.+-]+(?=\s|$|\{|\}|\[|\])/gm, '$1'));
+  }
+
+  return out.join('\n');
+}
+
+function isPlainObj(v: unknown): v is Record<string, any> {
+  return typeof v === 'object' && v !== null && !Array.isArray(v);
+}
+
+function emitYamlScalar(val: unknown): string {
+  if (val === null || val === undefined) return 'null';
+  if (typeof val === 'boolean') return val ? 'True' : 'False';
+  if (typeof val === 'number') return Number.isFinite(val) ? String(val) : '0';
+  const s = String(val);
+  if (s === '') return '""';
+  if (/^(True|False|true|false|null|~)$/.test(s)) return s;
+  if (/^[A-Za-z0-9_./,-]+$/.test(s) && !/^[-0-9]/.test(s)) return s;
+  if (/^-?\d+(\.\d+)?(e[+-]?\d+)?$/i.test(s)) return s;
+  if (/^-?\d+(\.\d+)?,-?\d+(\.\d+)?$/.test(s)) return s;
+  return `'${s.replace(/'/g, "''")}'`;
+}
+
+function emitYamlLines(val: unknown, indent: number, out: string[]): void {
+  const pad = ' '.repeat(indent);
+  if (Array.isArray(val)) {
+    if (val.length === 0) return;
+    for (const item of val) {
+      if (isPlainObj(item)) {
+        const entries = Object.entries(item).filter(([k]) => k !== '__ss14Type');
+        if (entries.length === 0) {
+          out.push(`${pad}- {}`);
+          continue;
+        }
+        const [fk, fv] = entries[0];
+        if (isPlainObj(fv)) {
+          const tag = typeof fv.__ss14Type === 'string' ? ` ${fv.__ss14Type}` : '';
+          const sub = Object.entries(fv).filter(([k]) => k !== '__ss14Type');
+          if (sub.length === 0 && !tag) {
+            out.push(`${pad}- ${fk}: {}`);
+          } else {
+            out.push(`${pad}- ${fk}:${tag}`);
+            emitYamlLines(fv, indent + 4, out);
+          }
+        } else if (Array.isArray(fv) && fv.length === 0) {
+          out.push(`${pad}- ${fk}: []`);
+        } else if (Array.isArray(fv)) {
+          out.push(`${pad}- ${fk}:`);
+          emitYamlLines(fv, indent + 2, out);
+        } else {
+          out.push(`${pad}- ${fk}: ${emitYamlScalar(fv)}`);
+        }
+        for (let i = 1; i < entries.length; i++) {
+          const [ek, ev] = entries[i];
+          emitYamlKeyVal(ek, ev, indent + 2, out);
+        }
+      } else {
+        out.push(`${pad}- ${emitYamlScalar(item)}`);
+      }
+    }
+    return;
+  }
+  if (isPlainObj(val)) {
+    for (const [k, v] of Object.entries(val)) {
+      if (k === '__ss14Type') continue;
+      emitYamlKeyVal(k, v, indent, out);
+    }
+  }
+}
+
+function emitYamlKeyVal(key: string, val: unknown, indent: number, out: string[]): void {
+  const pad = ' '.repeat(indent);
+  const safeKey = /^[A-Za-z0-9_.-]+$/.test(key) ? key : `'${key.replace(/'/g, "''")}'`;
+  if (isPlainObj(val)) {
+    const tag = typeof val.__ss14Type === 'string' ? ` ${val.__ss14Type}` : '';
+    const entries = Object.entries(val).filter(([k]) => k !== '__ss14Type');
+    if (entries.length === 0 && !tag) {
+      out.push(`${pad}${safeKey}: {}`);
+    } else {
+      out.push(`${pad}${safeKey}:${tag}`);
+      emitYamlLines(val, indent + 2, out);
+    }
+  } else if (Array.isArray(val)) {
+    if (val.length === 0) {
+      out.push(`${pad}${safeKey}: []`);
+    } else {
+      out.push(`${pad}${safeKey}:`);
+      emitYamlLines(val, indent, out);
+    }
+  } else {
+    out.push(`${pad}${safeKey}: ${emitYamlScalar(val)}`);
+  }
+}
+
+function remapComponentUids(comp: Record<string, any>, uidRemap: Map<number, number>): Record<string, any> {
+  const remapOne = (v: unknown) => {
+    const n = Number(v);
+    return Number.isInteger(n) && uidRemap.has(n) ? uidRemap.get(n)! : v;
+  };
+  if (comp.type === 'Joint' && isPlainObj(comp.joints)) {
+    const joints: Record<string, any> = {};
+    for (const [jid, j] of Object.entries(comp.joints)) {
+      if (isPlainObj(j)) {
+        joints[jid] = {
+          ...j,
+          ...(j.bodyA !== undefined ? { bodyA: remapOne(j.bodyA) } : {}),
+          ...(j.bodyB !== undefined ? { bodyB: remapOne(j.bodyB) } : {}),
+        };
+      } else {
+        joints[jid] = j;
+      }
+    }
+    return { ...comp, joints };
+  }
+  if (comp.type === 'ContainerContainer' && isPlainObj(comp.containers)) {
+    const containers: Record<string, any> = {};
+    for (const [cid, c] of Object.entries(comp.containers)) {
+      if (isPlainObj(c)) {
+        const nextC: Record<string, any> = { ...c };
+        if (nextC.ent !== undefined && nextC.ent !== null) nextC.ent = remapOne(nextC.ent);
+        if (Array.isArray(nextC.ents)) nextC.ents = nextC.ents.map(remapOne);
+        containers[cid] = nextC;
+      } else {
+        containers[cid] = c;
+      }
+    }
+    return { ...comp, containers };
+  }
+  if (comp.type === 'Transform' && comp.parent !== undefined) {
+    return { ...comp, parent: remapOne(comp.parent) };
+  }
+  return comp;
 }
 
 function formatFloat(n: number): string {
@@ -358,12 +526,15 @@ export function exportSS14MapYaml(
     }
   }
 
-  // Assign clean sequential UIDs (1 = Map entity if Map, then grids, then entities)
+  // Assign clean sequential UIDs (1 = Map entity if Map, then grids, then entities, then child container entities)
   let nextUid = 1;
   const mapUid = includeMapEntity ? nextUid++ : null;
   const gridUidMap = new Map<number, number>();
+  const origUidRemap = new Map<number, number>();
   for (const g of grids) {
-    gridUidMap.set(g.uid, nextUid++);
+    const newGid = nextUid++;
+    gridUidMap.set(g.uid, newGid);
+    if (g.origUid !== undefined) origUidRemap.set(g.origUid, newGid);
   }
 
   const allEntityEntries: Array<{
@@ -373,7 +544,15 @@ export function exportSS14MapYaml(
     x: number;
     y: number;
     rotation: number;
+    rawRotRad?: number;
     color?: string;
+    rawComponents?: Record<string, any>[];
+  }> = [];
+
+  const allChildEntries: Array<{
+    uid: number;
+    protoId: string;
+    rawComponents: Record<string, any>[];
   }> = [];
 
   let totalTiles = 0;
@@ -387,19 +566,34 @@ export function exportSS14MapYaml(
     totalTiles += g.tiles.size;
     totalDecals += g.decals.length;
     for (const e of g.entities) {
+      const uid = nextUid++;
+      if (e.origUid !== undefined) origUidRemap.set(e.origUid, uid);
       allEntityEntries.push({
-        uid: nextUid++,
+        uid,
         protoId: e.protoId,
         gridUid: gUid,
         x: e.x,
         y: e.y,
         rotation: e.rotation,
+        rawRotRad: e.rawRotRad,
         color: e.color,
+        rawComponents: e.rawComponents,
       });
+    }
+    if (g.childEntities) {
+      for (const ch of g.childEntities) {
+        const uid = nextUid++;
+        origUidRemap.set(ch.origUid, uid);
+        allChildEntries.push({
+          uid,
+          protoId: ch.protoId,
+          rawComponents: ch.rawComponents,
+        });
+      }
     }
   }
 
-  const totalEntityCount = (mapUid ? 1 : 0) + grids.length + allEntityEntries.length;
+  const totalEntityCount = (mapUid ? 1 : 0) + grids.length + allEntityEntries.length + allChildEntries.length;
   const now = new Date();
   const pad2 = (n: number) => String(n).padStart(2, '0');
   const timeStr = `${pad2(now.getMonth() + 1)}/${pad2(now.getDate())}/${now.getFullYear()} ${pad2(now.getHours())}:${pad2(now.getMinutes())}:${pad2(now.getSeconds())}`;
@@ -575,36 +769,77 @@ export function exportSS14MapYaml(
 
     out.push(`    - type: GasTileOverlay`);
     out.push(`    - type: RadiationGridResistance`);
+
+    // Preserve extra grid components (BecomesStation, Joint with remapped bodyA/bodyB, etc.)
+    if (g.extraComponents && g.extraComponents.length > 0) {
+      for (const comp of g.extraComponents) {
+        if (!comp || !comp.type || STANDARD_GRID_COMPS.has(comp.type)) continue;
+        const remapped = remapComponentUids(comp, origUidRemap);
+        emitYamlLines([remapped], 4, out);
+      }
+    }
   }
 
-  // Group all entities by prototype ID (matching real SS14 map files!)
-  const byProto = new Map<string, typeof allEntityEntries>();
+  // Group all entities (and preserved container child entities) by prototype ID
+  const byProto = new Map<
+    string,
+    Array<
+      | { kind: 'grid'; entry: (typeof allEntityEntries)[number] }
+      | { kind: 'child'; entry: (typeof allChildEntries)[number] }
+    >
+  >();
   for (const e of allEntityEntries) {
     let list = byProto.get(e.protoId);
     if (!list) {
       list = [];
       byProto.set(e.protoId, list);
     }
-    list.push(e);
+    list.push({ kind: 'grid', entry: e });
+  }
+  for (const ch of allChildEntries) {
+    let list = byProto.get(ch.protoId);
+    if (!list) {
+      list = [];
+      byProto.set(ch.protoId, list);
+    }
+    list.push({ kind: 'child', entry: ch });
   }
 
   for (const protoId of Array.from(byProto.keys()).sort((a, b) => a.localeCompare(b))) {
     const list = byProto.get(protoId)!;
     out.push(`- proto: ${protoId}`);
     out.push(`  entities:`);
-    for (const e of list) {
+    for (const item of list) {
+      if (item.kind === 'child') {
+        const ch = item.entry;
+        out.push(`  - uid: ${ch.uid}`);
+        out.push(`    components:`);
+        const remapped = ch.rawComponents.map((c) => remapComponentUids(c, origUidRemap));
+        emitYamlLines(remapped, 4, out);
+        continue;
+      }
+      const e = item.entry;
       out.push(`  - uid: ${e.uid}`);
       out.push(`    components:`);
       out.push(`    - type: Transform`);
       out.push(`      pos: ${formatFloat(e.x + 0.5)},${formatFloat(e.y + 0.5)}`);
       out.push(`      parent: ${e.gridUid}`);
-      if (e.rotation % 4 !== 0) {
+      if (e.rawRotRad !== undefined && Math.abs(e.rawRotRad) > 1e-6) {
+        out.push(`      rot: ${e.rawRotRad} rad`);
+      } else if (e.rotation % 4 !== 0) {
         const rad = -((e.rotation % 4) * Math.PI) / 2;
         out.push(`      rot: ${rad} rad`);
       }
       if (e.color && e.color.toUpperCase() !== '#FFFFFF') {
         out.push(`    - type: AtmosPipeColor`);
         out.push(`      color: '${e.color.toUpperCase()}'`);
+      }
+      if (e.rawComponents && e.rawComponents.length > 0) {
+        for (const comp of e.rawComponents) {
+          if (!comp || !comp.type || comp.type === 'Transform' || comp.type === 'AtmosPipeColor') continue;
+          const remapped = remapComponentUids(comp, origUidRemap);
+          emitYamlLines([remapped], 4, out);
+        }
       }
     }
   }
@@ -727,7 +962,7 @@ export function importSS14MapYaml(
               x: dx,
               y: dy,
               color,
-              angle: Math.round(angleDeg),
+              angle: Math.round(angleDeg * 1000) / 1000,
               zIndex,
               cleanable,
             });
@@ -751,8 +986,11 @@ export function importSS14MapYaml(
         }
       }
 
+      const extraComponents = comps.filter((c) => c?.type && !STANDARD_GRID_COMPS.has(c.type));
+
       gridsByUid.set(uid, {
         uid,
+        origUid: uid,
         name: typeof metaComp?.name === 'string' ? metaComp.name : `grid-${uid}`,
         offsetX,
         offsetY,
@@ -762,6 +1000,8 @@ export function importSS14MapYaml(
         tiles,
         decals,
         entities: [],
+        extraComponents: extraComponents.length > 0 ? extraComponents : undefined,
+        childEntities: [],
       });
     }
   }
@@ -771,9 +1011,12 @@ export function importSS14MapYaml(
     warnings.push('В файле не найден компонент MapGrid.');
   }
 
-  // Pass 2: assign entities to their parent grid
+  // Pass 2: assign entities to their parent grid (and collect container child entities!)
   let nextEntUid = 1;
   let totalEntities = 0;
+  const origEntToGrid = new Map<number, SerializedGridData>();
+  const orphanChildren: Array<{ parentOrigUid: number; child: PreservedChildEntity }> = [];
+
   for (const grp of entGroups) {
     if (!grp || typeof grp !== 'object') continue;
     const protoId = typeof grp.proto === 'string' ? grp.proto : '';
@@ -784,8 +1027,17 @@ export function importSS14MapYaml(
       const comps = ent.components as Record<string, any>[];
       const xform = comps.find((c) => c?.type === 'Transform');
       const parentUid = Number(xform?.parent);
+      const origUid = Number(ent.uid);
       const grid = gridsByUid.get(parentUid);
-      if (!grid) continue;
+      if (!grid) {
+        if (Number.isFinite(origUid) && Number.isFinite(parentUid)) {
+          orphanChildren.push({
+            parentOrigUid: parentUid,
+            child: { origUid, protoId, rawComponents: comps },
+          });
+        }
+        continue;
+      }
       const [px, py] = parseVec2String(xform?.pos);
       const rad = parseAngleRad(xform?.rot);
       // Convert CCW radians -> CW cardinal step 0..3
@@ -793,17 +1045,32 @@ export function importSS14MapYaml(
       const rotIdx = ((Math.round(cwDeg / 90) % 4) + 4) % 4;
       const pipeColorComp = comps.find((c) => c?.type === 'AtmosPipeColor');
       const color = typeof pipeColorComp?.color === 'string' ? pipeColorComp.color : undefined;
+      const rawComponents = comps.filter((c) => c?.type && c.type !== 'Transform' && c.type !== 'AtmosPipeColor');
 
       grid.entities.push({
         uid: nextEntUid++,
+        origUid: Number.isFinite(origUid) ? origUid : undefined,
         protoId,
-        x: Math.round((px - 0.5) * 32) / 32,
-        y: Math.round((py - 0.5) * 32) / 32,
+        x: Math.round((px - 0.5) * 1e6) / 1e6,
+        y: Math.round((py - 0.5) * 1e6) / 1e6,
         rotation: rotIdx,
+        rawRotRad: Math.abs(rad) > 1e-6 ? rad : undefined,
         color,
+        rawComponents: rawComponents.length > 0 ? rawComponents : undefined,
       });
+      if (Number.isFinite(origUid)) origEntToGrid.set(origUid, grid);
       totalEntities++;
     }
+  }
+
+  // Attach container/child entities to the grid owning their ancestor entity
+  const firstGrid = Array.from(gridsByUid.values())[0];
+  for (const oc of orphanChildren) {
+    const ownerGrid = origEntToGrid.get(oc.parentOrigUid) ?? firstGrid;
+    if (!ownerGrid) continue;
+    if (!ownerGrid.childEntities) ownerGrid.childEntities = [];
+    ownerGrid.childEntities.push(oc.child);
+    if (Number.isFinite(oc.child.origUid)) origEntToGrid.set(oc.child.origUid, ownerGrid);
   }
 
   const grids = Array.from(gridsByUid.values());

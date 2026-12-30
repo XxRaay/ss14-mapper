@@ -186,6 +186,10 @@ export interface PlacedEntity {
   y: number;
   rotation: number; // 0=South, 1=West, 2=North, 3=East (SS14 cardinal steps * 90deg CW)
   color?: string; // optional override color (used for SS14 Atmos pipes!)
+  // Lossless SS14 YAML round-trip metadata (preserved when importing real maps)
+  origUid?: number;
+  rawRotRad?: number;
+  rawComponents?: Record<string, any>[];
 }
 
 export interface PlacedDecal {
@@ -248,10 +252,20 @@ export interface MapGridMeta {
   visible: boolean;
 }
 
+export interface PreservedChildEntity {
+  origUid: number;
+  protoId: string;
+  rawComponents: Record<string, any>[];
+}
+
 export interface SerializedGridData extends MapGridMeta {
   tiles: Map<string, PlacedTile>;
   decals: PlacedDecal[];
   entities: PlacedEntity[];
+  // Lossless SS14 YAML round-trip metadata (preserved when importing real maps)
+  origUid?: number;
+  extraComponents?: Record<string, any>[];
+  childEntities?: PreservedChildEntity[];
 }
 
 export interface LayerVisibility {
