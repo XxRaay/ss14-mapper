@@ -90,6 +90,7 @@ The backend Vite plugin (`server/vite-plugin-ss14.ts`) resolves `ss14Root` and `
 
 ```bash
 npm run dev        # Start dev server on http://localhost:5174
+npm test           # Run automated test suite (node --test)
 npm run typecheck  # TypeScript check (tsc --noEmit)
 npm run build      # Production build (dist/)
 npm run preview    # Preview built bundle

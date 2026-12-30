@@ -1,0 +1,361 @@
+import { describe, it } from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import {
+  computeFixGridAtmosModes,
+  exportSS14MapYaml,
+  FIX_GRID_ATMOS_MIXES,
+  importSS14MapYaml,
+} from '../src/engine/ss14MapIO.ts';
+import type { EntityProto, PlacedTile, SerializedGridData, TileProto } from '../src/types/ss14.ts';
+
+function makeTileProto(id: string, isSpace = false): TileProto {
+  return { id, name: id, rawName: id, category: isSpace ? 'space' : 'floors', sprite: null, variants: 1, isSpace, isSubFloor: false };
+}
+
+function makeEntProto(id: string, extra: Partial<EntityProto> = {}): EntityProto {
+  return {
+    id,
+    name: id,
+    rawName: id,
+    suffix: null,
+    category: 'walls',
+    folder: '',
+    spritePath: null,
+    spriteState: null,
+    layers: [],
+    drawDepth: 0,
+    placementMode: 'SnapgridCenter',
+    airtight: false,
+    iconSmooth: null,
+    cableVis: null,
+    ...extra,
+  };
+}
+
+const tileProtos = new Map<string, TileProto>([
+  ['Space', makeTileProto('Space', true)],
+  ['FloorSteel', makeTileProto('FloorSteel')],
+  ['Plating', makeTileProto('Plating')],
+]);
+
+const entityProtos = new Map<string, EntityProto>([
+  ['WallSolid', makeEntProto('WallSolid', { airtight: true })],
+  ['AtmosFixBlockerMarker', makeEntProto('AtmosFixBlockerMarker', { atmosFixMode: 1 })],
+  ['AtmosFixOxygenMarker', makeEntProto('AtmosFixOxygenMarker', { atmosFixMode: 2 })],
+  ['AtmosFixPlasmaMarker', makeEntProto('AtmosFixPlasmaMarker', { atmosFixMode: 4 })],
+  ['AtmosFixFreezerMarker', makeEntProto('AtmosFixFreezerMarker', { atmosFixMode: 6 })],
+]);
+
+describe('ss14MapIO', () => {
+  it('round-trips Map v7 with negative coordinates, decals, pipes, and non-cardinal rotations', () => {
+    const tiles = new Map<string, PlacedTile>([
+      ['-17,-1', { id: 'FloorSteel', variant: 2 }],
+      ['-16,-1', { id: 'Plating', variant: 1 }],
+      ['0,0', { id: 'FloorSteel', variant: 0 }],
+      ['1,0', { id: 'FloorSteel', variant: 3 }],
+    ]);
+
+    const grid: SerializedGridData = {
+      uid: 2,
+      origUid: 8364,
+      name: 'AlphaStation',
+      offsetX: 0.500328,
+      offsetY: -1.25001,
+      isShuttle: true,
+      hasAtmos: true,
+      visible: true,
+      tiles,
+      decals: [
+        { uid: 1, id: 'DirtLight', x: -16.25, y: -0.75, color: '#AABBCC80', angle: 90, zIndex: 2, cleanable: true },
+        { uid: 2, id: 'Arrows', x: 0.125, y: 0.25, color: '#FFFFFFFF', angle: 37.5, zIndex: -1, cleanable: false },
+      ],
+      entities: [
+        { uid: 1, origUid: 100, protoId: 'WallSolid', x: -17, y: -1, rotation: 0 },
+        { uid: 2, origUid: 101, protoId: 'GasPipeStraight', x: 0, y: 0, rotation: 1, color: '#0055CCFF' },
+        { uid: 3, origUid: 102, protoId: 'Chair', x: 1.123456, y: 0, rotation: 0, rawRotRad: 0.785398 },
+      ],
+      extraComponents: [{ type: 'BecomesStation', id: 'Alpha' }],
+    };
+
+    const exp = exportSS14MapYaml([grid], {
+      category: 'Map',
+      fixGridAtmos: true,
+      entityProtos,
+      tileProtos,
+    });
+
+    assert.equal(exp.stats.grids, 1);
+    assert.equal(exp.stats.tiles, 4);
+    assert.equal(exp.stats.decals, 2);
+    assert.equal(exp.stats.entities, 3);
+    assert.equal(exp.stats.atmosTiles, 3); // WallSolid at -17,-1 is airtight!
+    assert.ok(exp.yaml.includes('category: Map'));
+    assert.ok(exp.yaml.includes('format: 7'));
+    assert.ok(exp.yaml.includes('type: BecomesStation'));
+    assert.ok(exp.yaml.includes('0: Space'));
+    assert.ok(exp.yaml.includes('!type:SoundPathSpecifier'));
+
+    const re = importSS14MapYaml(exp.yaml, { entityProtos, tileProtos, fixGridAtmos: false });
+    assert.equal(re.warnings.length, 0);
+    assert.equal(re.grids.length, 1);
+    const rg = re.grids[0];
+    assert.equal(rg.name, 'AlphaStation');
+    assert.equal(rg.isShuttle, true);
+    assert.ok(Math.abs(rg.offsetX - 0.500328) < 1e-5);
+    assert.ok(Math.abs(rg.offsetY - -1.25001) < 1e-5);
+    assert.equal(rg.tiles.size, 4);
+    assert.deepEqual(rg.tiles.get('-17,-1'), { id: 'FloorSteel', variant: 2 });
+    assert.deepEqual(rg.tiles.get('-16,-1'), { id: 'Plating', variant: 1 });
+    assert.equal(rg.decals.length, 2);
+    const arrow = rg.decals.find((d) => d.id === 'Arrows')!;
+    assert.ok(Math.abs(arrow.angle - 37.5) < 0.01);
+    assert.equal(arrow.zIndex, -1);
+    const dirt = rg.decals.find((d) => d.id === 'DirtLight')!;
+    assert.equal(dirt.cleanable, true);
+    assert.equal(dirt.color, '#AABBCC80');
+    const chair = rg.entities.find((e) => e.protoId === 'Chair')!;
+    assert.ok(Math.abs(chair.x - 1.123456) < 1e-5);
+    assert.ok(chair.rawRotRad !== undefined && Math.abs(chair.rawRotRad - 0.785398) < 1e-5);
+    const pipe = rg.entities.find((e) => e.protoId === 'GasPipeStraight')!;
+    assert.equal(pipe.color, '#0055CCFF');
+    assert.equal(pipe.rotation, 1);
+    assert.ok(rg.extraComponents?.some((c) => c.type === 'BecomesStation'));
+  });
+
+  it('exports standalone Grid category with NO MapEntity and only the active grid', () => {
+    const g1: SerializedGridData = {
+      uid: 2,
+      name: 'station',
+      offsetX: 0,
+      offsetY: 0,
+      isShuttle: false,
+      hasAtmos: true,
+      visible: true,
+      tiles: new Map([['0,0', { id: 'FloorSteel', variant: 0 }]]),
+      decals: [],
+      entities: [],
+    };
+    const g2: SerializedGridData = {
+      uid: 5,
+      name: 'arrivals-shuttle',
+      offsetX: 0,
+      offsetY: 0,
+      isShuttle: true,
+      hasAtmos: true,
+      visible: true,
+      tiles: new Map([['1,1', { id: 'Plating', variant: 0 }]]),
+      decals: [],
+      entities: [],
+    };
+
+    const exp = exportSS14MapYaml([g1, g2], {
+      category: 'Grid',
+      activeGridUid: 5,
+      fixGridAtmos: false,
+      entityProtos,
+      tileProtos,
+    });
+
+    assert.equal(exp.stats.grids, 1);
+    assert.ok(exp.yaml.includes('category: Grid'));
+    assert.ok(exp.yaml.includes('maps: []'));
+    assert.ok(exp.yaml.includes('orphans:\n- 1'));
+    assert.ok(!exp.yaml.includes('name: Map Entity'));
+    assert.ok(exp.yaml.includes('name: arrivals-shuttle'));
+    assert.ok(!exp.yaml.includes('name: station'));
+  });
+
+  it('computes exact fixgridatmos modes including vacuum blocker & airtight exclusion', () => {
+    const tiles = new Map<string, PlacedTile>([
+      ['0,0', { id: 'FloorSteel', variant: 0 }], // standard air (0)
+      ['1,0', { id: 'FloorSteel', variant: 0 }], // airtight wall -> excluded
+      ['2,0', { id: 'FloorSteel', variant: 0 }], // vacuum (1)
+      ['3,0', { id: 'FloorSteel', variant: 0 }], // oxygen GM (2)
+      ['4,0', { id: 'FloorSteel', variant: 0 }], // plasma GM (4)
+      ['5,0', { id: 'FloorSteel', variant: 0 }], // freezer (6)
+      ['6,0', { id: 'Space', variant: 0 }], // space -> excluded
+    ]);
+    const entities = [
+      { uid: 1, protoId: 'WallSolid', x: 1, y: 0, rotation: 0 },
+      { uid: 2, protoId: 'AtmosFixBlockerMarker', x: 2, y: 0, rotation: 0 },
+      { uid: 3, protoId: 'AtmosFixOxygenMarker', x: 3, y: 0, rotation: 0 },
+      { uid: 4, protoId: 'AtmosFixPlasmaMarker', x: 4, y: 0, rotation: 0 },
+      { uid: 5, protoId: 'AtmosFixFreezerMarker', x: 5, y: 0, rotation: 0 },
+    ];
+    const modes = computeFixGridAtmosModes(tiles, entities, entityProtos, tileProtos);
+    assert.equal(modes.get('0,0'), 0);
+    assert.equal(modes.has('1,0'), false);
+    assert.equal(modes.get('2,0'), 1);
+    assert.equal(modes.get('3,0'), 2);
+    assert.equal(modes.get('4,0'), 4);
+    assert.equal(modes.get('5,0'), 6);
+    assert.equal(modes.has('6,0'), false);
+    assert.equal(FIX_GRID_ATMOS_MIXES.length, 9);
+  });
+
+  it('imports maps where tileId 0 is NOT Space (e.g. 0: Plating)', () => {
+    const tilesBuf = Buffer.alloc(256 * 7); // all zero => tileId 0 everywhere
+    const b64 = tilesBuf.toString('base64');
+    const yaml = `
+meta:
+  format: 7
+  category: Grid
+maps: []
+grids:
+- 1
+tilemap:
+  0: Plating
+entities:
+- proto: ""
+  entities:
+  - uid: 1
+    components:
+    - type: MapGrid
+      chunks:
+        0,0:
+          ind: 0,0
+          tiles: ${b64}
+          version: 7
+`;
+    const res = importSS14MapYaml(yaml, { entityProtos, tileProtos, fixGridAtmos: false });
+    assert.equal(res.stats.tiles, 256);
+    assert.equal(res.grids[0].tiles.get('0,0')?.id, 'Plating');
+  });
+
+  it('preserves !type:WeldJoint, !type:Container, !type:ContainerSlot, and InsideEntityStorage with remapped UIDs', () => {
+    const tilesBuf = Buffer.alloc(256 * 7);
+    tilesBuf.writeUInt32LE(1, 0);
+    const b64 = tilesBuf.toString('base64');
+    const yaml = `
+meta:
+  format: 7
+  category: Map
+maps:
+- 780
+grids:
+- 8364
+- 11906
+tilemap:
+  0: Space
+  1: FloorSteel
+entities:
+- proto: ""
+  entities:
+  - uid: 780
+    components:
+    - type: Map
+      mapPaused: True
+  - uid: 8364
+    components:
+    - type: MetaData
+      name: Main
+    - type: Transform
+      parent: 780
+    - type: MapGrid
+      chunks:
+        0,0:
+          ind: 0,0
+          tiles: ${b64}
+          version: 7
+    - type: BecomesStation
+      id: TestStation
+    - type: Joint
+      joints:
+        dock1: !type:WeldJoint
+          bodyA: 8364
+          bodyB: 11906
+          id: dock1
+  - uid: 11906
+    components:
+    - type: MetaData
+      name: Pod
+    - type: Transform
+      parent: 780
+    - type: MapGrid
+      chunks:
+        0,0:
+          ind: 0,0
+          tiles: ${b64}
+          version: 7
+- proto: LockerBase
+  entities:
+  - uid: 500
+    components:
+    - type: Transform
+      pos: 0.5,0.5
+      parent: 8364
+    - type: ContainerContainer
+      containers:
+        entity_storage: !type:Container
+          showEnts: False
+          occludes: True
+          ents:
+          - 501
+        label_slot: !type:ContainerSlot
+          showEnts: False
+          ent: 502
+- proto: Wrench
+  entities:
+  - uid: 501
+    components:
+    - type: Transform
+      parent: 500
+    - type: InsideEntityStorage
+  - uid: 502
+    components:
+    - type: Transform
+      parent: 500
+`;
+    const imp = importSS14MapYaml(yaml, { entityProtos, tileProtos, fixGridAtmos: false });
+    assert.equal(imp.grids[0].childEntities?.length, 2);
+
+    const exp = exportSS14MapYaml(imp.grids, { category: 'Map', fixGridAtmos: false, entityProtos, tileProtos });
+    assert.ok(exp.yaml.includes('!type:WeldJoint'));
+    assert.ok(exp.yaml.includes('!type:Container'));
+    assert.ok(exp.yaml.includes('!type:ContainerSlot'));
+    assert.ok(exp.yaml.includes('type: InsideEntityStorage'));
+    assert.ok(exp.yaml.includes('bodyA: 2'));
+    assert.ok(exp.yaml.includes('bodyB: 3'));
+    assert.ok(exp.yaml.includes('parent: 4')); // remapped LockerBase uid!
+  });
+
+  it('throws on invalid YAML and warns when no MapGrid exists', () => {
+    assert.throws(() => importSS14MapYaml('', { entityProtos, tileProtos }));
+    const res = importSS14MapYaml('meta:\n  format: 7\nentities: []\n', { entityProtos, tileProtos });
+    assert.equal(res.grids.length, 0);
+    assert.ok(res.warnings.length > 0);
+  });
+
+  const ss14Root = process.env.SS14_ROOT || '';
+  for (const rel of [
+    'Resources/Maps/Test/floor3x3.yml',
+    'Resources/Maps/Test/Atmospherics/tile_atmosphere_test_room.yml',
+    'Resources/Maps/Shuttles/arrivals.yml',
+    'Resources/Maps/box.yml',
+  ]) {
+    const fullPath = ss14Root ? `${ss14Root}/${rel}` : '';
+    it(`round-trips real SS14 map: ${rel}`, { skip: !fullPath || !fs.existsSync(fullPath) }, () => {
+      const raw = fs.readFileSync(fullPath, 'utf8');
+      const imp = importSS14MapYaml(raw, { entityProtos, tileProtos, fixGridAtmos: true });
+      assert.equal(imp.warnings.length, 0);
+      assert.ok(imp.grids.length >= 1);
+      assert.ok(imp.stats.tiles > 0);
+
+      const category = imp.category === 'Grid' ? 'Grid' : 'Map';
+      const exp = exportSS14MapYaml(imp.grids, {
+        category,
+        activeGridUid: imp.grids[0].uid,
+        fixGridAtmos: true,
+        entityProtos,
+        tileProtos,
+      });
+      const re = importSS14MapYaml(exp.yaml, { entityProtos, tileProtos, fixGridAtmos: false });
+      assert.equal(re.warnings.length, 0);
+      assert.equal(re.grids.length, imp.grids.length);
+      assert.equal(re.stats.tiles, imp.stats.tiles);
+      assert.equal(re.stats.decals, imp.stats.decals);
+      assert.equal(re.stats.entities, imp.stats.entities);
+    });
+  }
+});

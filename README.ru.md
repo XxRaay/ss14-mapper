@@ -82,6 +82,7 @@ npm run dev
 
 ```bash
 npm run dev        # Запуск dev-сервера на http://localhost:5174
+npm test           # Запуск автотестов (node --test)
 npm run typecheck  # Проверка типов (tsc --noEmit)
 npm run build      # Продакшен-сборка (dist/)
 npm run preview    # Просмотр собранного бандла
