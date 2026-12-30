@@ -12,6 +12,12 @@ import type {
 } from '../types/ss14.ts';
 import type { Cell, ShapeKind } from './shapes.ts';
 import { getShapeCells } from './shapes.ts';
+import {
+  entityHasAccessOverride,
+  entityHasAccessReader,
+  formatAccessSummary,
+  getEntityAccessGroups,
+} from './access.ts';
 import { computeFixGridAtmosModes, FIX_GRID_ATMOS_MIXES } from './ss14MapIO.ts';
 import {
   collectPresetCellSet,
@@ -754,6 +760,24 @@ export function renderMapperCanvas(
 
     drawSmoothedEntity(ctx, proto, Math.round(ent.x), Math.round(ent.y), ent.rotation, ew, lookup, ent.color);
 
+    // Subtle AccessReader overlay when Access Configurator tool is active
+    if (opts.activeTool === 'access' && tilePx >= 8 && entityHasAccessReader(ent, proto)) {
+      const aGroups = getEntityAccessGroups(ent, proto);
+      const isOpen = aGroups.length === 0;
+      const isMod = entityHasAccessOverride(ent);
+      ctx.fillStyle = isOpen ? 'rgba(65, 220, 120, 0.20)' : 'rgba(235, 150, 55, 0.22)';
+      ctx.strokeStyle = isOpen ? 'rgba(85, 235, 140, 0.72)' : 'rgba(245, 170, 75, 0.78)';
+      ctx.lineWidth = 1.25;
+      ctx.fillRect(-ew / 2 + 1, -ew / 2 + 1, Math.max(1, ew - 2), Math.max(1, ew - 2));
+      ctx.strokeRect(-ew / 2 + 1, -ew / 2 + 1, Math.max(1, ew - 2), Math.max(1, ew - 2));
+      if (isMod) {
+        ctx.fillStyle = '#52e6ff';
+        ctx.beginPath();
+        ctx.arc(ew / 2 - 4, -ew / 2 + 4, 2.5, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    }
+
     // Highlight hovered entity in Pick / Erase mode (matching MappingOverlay.cs green/red!)
       if (opts.hoveredEntityUid === ent.uid) {
         if (opts.activeTool === 'erase-entity') {
@@ -786,6 +810,21 @@ export function renderMapperCanvas(
           ctx.fillStyle = 'rgba(14, 15, 22, 0.9)';
           ctx.fillRect(tilePx / 2 + 4, -tilePx / 2, tw + 8, 15);
           ctx.strokeStyle = 'rgba(255, 214, 70, 0.85)';
+          ctx.lineWidth = 1;
+          ctx.strokeRect(tilePx / 2 + 3.5, -tilePx / 2 - 0.5, tw + 9, 16);
+          ctx.fillStyle = '#fff5ee';
+          ctx.fillText(lbl, tilePx / 2 + 8, -tilePx / 2 + 11);
+        } else if (opts.activeTool === 'access') {
+          const aGroups = getEntityAccessGroups(ent, proto);
+          const lbl = `${formatAccessSummary(aGroups)} (#${ent.uid})`;
+          ctx.strokeStyle = aGroups.length === 0 ? 'rgba(85, 235, 140, 0.98)' : 'rgba(255, 195, 75, 0.98)';
+          ctx.lineWidth = 2;
+          ctx.strokeRect(-tilePx / 2 + 1, -tilePx / 2 + 1, tilePx - 2, tilePx - 2);
+          ctx.font = '600 10px "JetBrains Mono", monospace';
+          const tw = ctx.measureText(lbl).width;
+          ctx.fillStyle = 'rgba(14, 15, 22, 0.92)';
+          ctx.fillRect(tilePx / 2 + 4, -tilePx / 2, tw + 8, 15);
+          ctx.strokeStyle = aGroups.length === 0 ? 'rgba(85, 235, 140, 0.85)' : 'rgba(255, 195, 75, 0.85)';
           ctx.lineWidth = 1;
           ctx.strokeRect(tilePx / 2 + 3.5, -tilePx / 2 - 0.5, tw + 9, 16);
           ctx.fillStyle = '#fff5ee';

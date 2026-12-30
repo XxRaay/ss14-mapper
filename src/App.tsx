@@ -12,6 +12,7 @@ import {
   RefreshCw,
   RotateCw,
   Settings,
+  ShieldCheck,
   Stamp,
   Sun,
   Trash2,
@@ -55,7 +56,13 @@ import { DecalSpawnWindow } from './components/DecalSpawnWindow.tsx';
 import { ToolsWindow, type CompApplyMask } from './components/ToolsWindow.tsx';
 import { MapIOModal } from './components/MapIOModal.tsx';
 import { DeviceLinkModal } from './components/DeviceLinkModal.tsx';
+import { AccessConfiguratorModal } from './components/AccessConfiguratorModal.tsx';
 import { ViewVariablesWindow, type VvTarget } from './components/ViewVariablesWindow.tsx';
+import {
+  entityHasAccessReader,
+  resetEntityAccessOverride,
+  setEntityAccessGroups,
+} from './engine/access.ts';
 import { SetupModal } from './components/SetupModal.tsx';
 import type { VvComponentCatalogItem } from './engine/vv.ts';
 import { getMessages, localeToUiLang, type UiLang } from './i18n.ts';
@@ -214,6 +221,8 @@ export default function App() {
   const [vvCatalog, setVvCatalog] = useState<VvComponentCatalogItem[]>([]);
   const vvCatalogRequestedRef = useRef(false);
   const topZRef = useRef(60);
+  const [accessTargetUid, setAccessTargetUid] = useState<number | null>(null);
+  const [copiedAccess, setCopiedAccess] = useState<string[][] | null>(null);
   const mapRestoredRef = useRef(false);
   const restoreStartedRef = useRef(false);
   const worldVersionRef = useRef(1);
@@ -1983,6 +1992,17 @@ export default function App() {
       }
 
       if (e.button === 0) {
+        if (s.activeTool === 'access') {
+          const list = entityByTileRef.current.get(tileKey(hover.tileX, hover.tileY)) ?? [];
+          const sorted = [...list].sort(
+            (a, b) => (s.entityProtoMap.get(b.protoId)?.drawDepth ?? 0) - (s.entityProtoMap.get(a.protoId)?.drawDepth ?? 0)
+          );
+          const pick = sorted.find((ent) => entityHasAccessReader(ent, s.entityProtoMap.get(ent.protoId))) ?? sorted[0];
+          if (pick) {
+            setAccessTargetUid(pick.uid);
+          }
+          return;
+        }
         if (s.activeTool === 'vv') {
           const list = entityByTileRef.current.get(tileKey(hover.tileX, hover.tileY)) ?? [];
           const topEnt = [...list].sort(
@@ -2575,6 +2595,8 @@ export default function App() {
         setLayers((prev) => ({ ...prev, lightingEnabled: !prev.lightingEnabled }));
       } else if (e.code === 'KeyE') {
         setActiveTool((prev) => (prev === 'pick' ? (selectedEntity ? 'entity' : selectedTile ? 'tile' : 'none') : 'pick'));
+      } else if (e.code === 'KeyU' && !e.ctrlKey && !e.metaKey) {
+        setActiveTool((prev) => (prev === 'access' ? 'none' : 'access'));
       } else if (e.code === 'KeyV' && !e.ctrlKey && !e.metaKey) {
         if (e.shiftKey && hoveredEntityUidRef.current !== null) {
           openVvWindow({ kind: 'entity', uid: hoveredEntityUidRef.current });
@@ -2781,6 +2803,21 @@ export default function App() {
             }`}
           >
             <Link2 className="w-3.5 h-3.5" aria-hidden="true" />
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setActiveTool((prev) => (prev === 'access' ? 'none' : 'access'))}
+            aria-pressed={activeTool === 'access'}
+            title={t.accessTitle}
+            aria-label={t.accessAria}
+            className={`h-7 w-7 flex items-center justify-center rounded-[2px] border transition-colors active:scale-[0.97] ${
+              activeTool === 'access'
+                ? 'bg-[#4f3b18] border-[#f5b041] text-[#fff1cc]'
+                : 'bg-[#262938] hover:bg-[#363a50] border-[#3c4059] text-[#f5c26b]'
+            }`}
+          >
+            <ShieldCheck className="w-3.5 h-3.5" aria-hidden="true" />
           </button>
 
           <button
@@ -3320,6 +3357,7 @@ export default function App() {
               setActiveTool('device-link');
               scheduleRender();
             }}
+            onOpenAccessConfigurator={(uid) => setAccessTargetUid(uid)}
             initialX={win.x}
             initialY={win.y}
             zIndex={win.z}
@@ -3328,6 +3366,51 @@ export default function App() {
           />
         );
       })}
+
+      {/* SS14 Access Configurator Modal (AccessReader OR-of-ANDs editor) */}
+      {index && accessTargetUid !== null && (() => {
+        const ent = entitiesRef.current.find((e) => e.uid === accessTargetUid);
+        if (!ent) return null;
+        const proto = entityProtoMap.get(ent.protoId) ?? null;
+        const applyAccessUpdate = (nextEnt: PlacedEntity) => {
+          const idx = entitiesRef.current.findIndex((e) => e.uid === ent.uid);
+          if (idx < 0) return;
+          const prev = ent;
+          entitiesRef.current[idx] = nextEnt;
+          recordOp({
+            kind: 'entity-replace',
+            uid: prev.uid,
+            prev: {
+              ...prev,
+              rawComponents: prev.rawComponents ? JSON.parse(JSON.stringify(prev.rawComponents)) : undefined,
+              missingComponents: prev.missingComponents ? [...prev.missingComponents] : undefined,
+            },
+            next: {
+              ...nextEnt,
+              rawComponents: nextEnt.rawComponents ? JSON.parse(JSON.stringify(nextEnt.rawComponents)) : undefined,
+              missingComponents: nextEnt.missingComponents ? [...nextEnt.missingComponents] : undefined,
+            },
+          });
+          setLinkRev((v) => v + 1);
+          syncCountsAndHistory();
+          scheduleRender();
+        };
+        return (
+          <AccessConfiguratorModal
+            key={`${ent.uid}-${linkRev}`}
+            uiLang={uiLang}
+            entity={ent}
+            proto={proto}
+            accessLevels={index.accessLevels ?? []}
+            accessGroups={index.accessGroups ?? []}
+            copiedAccess={copiedAccess}
+            onCopyAccess={(g) => setCopiedAccess(g.map((x) => [...x]))}
+            onChangeAccess={(nextGroups) => applyAccessUpdate(setEntityAccessGroups(ent, nextGroups, proto))}
+            onResetOverride={() => applyAccessUpdate(resetEntityAccessOverride(ent))}
+            onClose={() => setAccessTargetUid(null)}
+          />
+        );
+      })()}
 
       {/* Active Tool Status Chip (bottom-center/right, out of F5's way) */}
       <div className="fixed bottom-3 right-3 z-30 flex items-center gap-2 px-3 py-1.5 rounded-[3px] bg-[#1b1c22]/90 border border-[#383c54] backdrop-blur-md text-[11px] text-[#cfd4e8] max-w-[90vw]">
@@ -3383,6 +3466,8 @@ export default function App() {
           <span className="text-[#8dd4ff] font-medium">{t.statusCompCopy}</span>
         ) : activeTool === 'comp-apply' ? (
           <span className="text-[#91e8a1] font-medium">{t.statusCompApply}</span>
+        ) : activeTool === 'access' ? (
+          <span className="text-[#f5c26b] font-medium">{t.statusAccessPick}</span>
         ) : activeTool === 'vv' ? (
           <span className="text-[#ffd966] font-medium">{t.statusVvPick}</span>
         ) : activeTool === 'device-link' ? (

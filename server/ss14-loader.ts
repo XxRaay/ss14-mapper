@@ -2,6 +2,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { load as yamlLoad, JSON_SCHEMA } from 'js-yaml';
 import type {
+  AccessGroupProto,
+  AccessLevelProto,
   ColorPaletteDef,
   DecalProto,
   DevicePortProto,
@@ -602,7 +604,7 @@ export class SS14Repository {
       try {
         const cached = JSON.parse(fs.readFileSync(this.cachePath, 'utf-8')) as SS14IndexPayload;
         if (
-          cached.cacheVersion === 11 &&
+          cached.cacheVersion === 13 &&
           cached.ss14Root === this.ss14Root &&
           cached.locale === this.locale &&
           cached.entities?.length > 100 &&
@@ -648,6 +650,8 @@ export class SS14Repository {
     const rawParallaxes = new Map<string, Record<string, any>>();
     const sourcePortsMap = new Map<string, DevicePortProto>();
     const sinkPortsMap = new Map<string, DevicePortProto>();
+    const accessLevelsMap = new Map<string, AccessLevelProto>();
+    const accessGroupsMap = new Map<string, AccessGroupProto>();
     let entityFileCount = 0;
 
     for (const file of allProtoFiles) {
@@ -664,7 +668,7 @@ export class SS14Repository {
         continue;
       }
 
-      if (!/type:\s*(entity|tile|entityCategory|decal|palette|parallax|sourcePort|sinkPort)\b/.test(txt)) continue;
+      if (!/type:\s*(entity|tile|entityCategory|decal|palette|parallax|sourcePort|sinkPort|accessLevel|accessGroup)\b/.test(txt)) continue;
 
       let docs: Record<string, any>[];
       try {
@@ -735,6 +739,18 @@ export class SS14Repository {
             name: resolveFtlValue(ftlMap.get(nameKey)?.val, ftlMap) ?? (nameKey || doc.id),
             description: resolveFtlValue(ftlMap.get(descKey)?.val, ftlMap) ?? (descKey || undefined),
           });
+        } else if (doc.type === 'accessLevel') {
+          const nameKey = typeof doc.name === 'string' ? doc.name : '';
+          accessLevelsMap.set(doc.id, {
+            id: doc.id,
+            name: resolveFtlValue(ftlMap.get(nameKey)?.val, ftlMap) ?? (nameKey || doc.id),
+            canAddToIdCard: doc.canAddToIdCard === false ? false : undefined,
+          });
+        } else if (doc.type === 'accessGroup') {
+          const tags = Array.isArray(doc.tags) ? doc.tags.filter((x: any) => typeof x === 'string') : [];
+          if (tags.length > 0) {
+            accessGroupsMap.set(doc.id, { id: doc.id, tags });
+          }
         } else if (doc.type === 'palette') {
           if (doc.colors && typeof doc.colors === 'object') {
             const colors: Array<{ name: string; hex: string }> = [];
@@ -984,6 +1000,34 @@ export class SS14Repository {
       const dlkComp = comps.get('DeviceLinkSink');
       const sourcePorts = Array.isArray(dlsComp?.ports) ? dlsComp.ports.map(String) : undefined;
       const sinkPorts = Array.isArray(dlkComp?.ports) ? dlkComp.ports.map(String) : undefined;
+      const accessComp = comps.get('AccessReader');
+      const hasAccessReader = comps.has('AccessReader');
+      const accessProviderContainer =
+        typeof accessComp?.containerAccessProvider === 'string' && accessComp.containerAccessProvider.trim()
+          ? accessComp.containerAccessProvider.trim()
+          : undefined;
+      let defaultAccess: string[][] | undefined = Array.isArray(accessComp?.access)
+        ? accessComp.access
+            .filter((g: any) => Array.isArray(g))
+            .map((g: any[]) => g.filter((t: any) => typeof t === 'string'))
+            .filter((g: string[]) => g.length > 0)
+        : undefined;
+      // SS14 airlocks/windoors/lockable buttons delegate AccessReader to a board inside ContainerFill!
+      if ((!defaultAccess || defaultAccess.length === 0) && accessProviderContainer) {
+        const cfComp = comps.get('ContainerFill');
+        const slotList = cfComp?.containers?.[accessProviderContainer];
+        const boardId = Array.isArray(slotList) ? slotList.find((x: any) => typeof x === 'string') : undefined;
+        if (boardId) {
+          const boardResolved = resolveEntityInheritance(boardId, rawEntities, entCache);
+          const boardAccess = boardResolved?.comps.get('AccessReader')?.access;
+          if (Array.isArray(boardAccess)) {
+            defaultAccess = boardAccess
+              .filter((g: any) => Array.isArray(g))
+              .map((g: any[]) => g.filter((t: any) => typeof t === 'string'))
+              .filter((g: string[]) => g.length > 0);
+          }
+        }
+      }
 
       entities.push({
         id,
@@ -1007,6 +1051,9 @@ export class SS14Repository {
         cableVis,
         sourcePorts: sourcePorts?.length ? sourcePorts : undefined,
         sinkPorts: sinkPorts?.length ? sinkPorts : undefined,
+        hasAccessReader: hasAccessReader || undefined,
+        defaultAccess: defaultAccess?.length ? defaultAccess : undefined,
+        accessProviderContainer,
         replacementKey: typeof replComp?.key === 'string' ? replComp.key : undefined,
         placementMode,
         placementSnap,
@@ -1057,6 +1104,8 @@ export class SS14Repository {
 
     const sourcePortsList = Array.from(sourcePortsMap.values()).sort((a, b) => a.id.localeCompare(b.id));
     const sinkPortsList = Array.from(sinkPortsMap.values()).sort((a, b) => a.id.localeCompare(b.id));
+    const accessLevelsList = Array.from(accessLevelsMap.values()).sort((a, b) => a.id.localeCompare(b.id));
+    const accessGroupsList = Array.from(accessGroupsMap.values()).sort((a, b) => a.id.localeCompare(b.id));
 
     // Detect target repository's DeviceLinkSource.linkedPorts serialization format:
     // - Legacy ValueTuple HashSet<(..., ...)> -> 'tuple' (`- - Source\n  - Sink`)
@@ -1081,7 +1130,7 @@ export class SS14Repository {
     }
 
     const payload: SS14IndexPayload = {
-      cacheVersion: 11,
+      cacheVersion: 13,
       ss14Root: this.ss14Root,
       locale: this.locale,
       loadedAt: new Date().toISOString(),
@@ -1104,6 +1153,8 @@ export class SS14Repository {
       parallaxes,
       sourcePorts: sourcePortsList,
       sinkPorts: sinkPortsList,
+      accessLevels: accessLevelsList,
+      accessGroups: accessGroupsList,
       linkedPortsFormat,
     };
 

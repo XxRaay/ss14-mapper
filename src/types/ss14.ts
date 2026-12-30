@@ -43,6 +43,17 @@ export interface DevicePortProto {
   defaultLinks?: string[];
 }
 
+export interface AccessLevelProto {
+  id: string;
+  name: string;
+  canAddToIdCard?: boolean;
+}
+
+export interface AccessGroupProto {
+  id: string;
+  tags: string[];
+}
+
 export interface EntityProto {
   id: string;
   name: string;
@@ -65,6 +76,9 @@ export interface EntityProto {
   cableVis?: CableVisualizerDef;
   sourcePorts?: string[]; // DeviceLinkSourceComponent.ports
   sinkPorts?: string[]; // DeviceLinkSinkComponent.ports
+  hasAccessReader?: boolean;
+  defaultAccess?: string[][]; // AccessReaderComponent.access OR-of-ANDs matrix (including ContainerFill DoorElectronics!)
+  accessProviderContainer?: string; // e.g. "board" when AccessReader delegates to ContainerFill board
   replacementKey?: string;
   placementMode: string;
   placementSnap: string[];
@@ -176,6 +190,8 @@ export interface SS14IndexPayload {
   parallaxes?: ParallaxProto[];
   sourcePorts?: DevicePortProto[];
   sinkPorts?: DevicePortProto[];
+  accessLevels?: AccessLevelProto[];
+  accessGroups?: AccessGroupProto[];
   linkedPortsFormat?: LinkedPortsFormat;
 }
 
@@ -331,4 +347,5 @@ export type ActiveTool =
   | 'comp-copy'
   | 'comp-apply'
   | 'device-link'
-  | 'vv';
+  | 'vv'
+  | 'access';

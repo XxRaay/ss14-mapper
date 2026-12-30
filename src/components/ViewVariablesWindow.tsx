@@ -12,6 +12,7 @@ import {
   RefreshCw,
   RotateCcw,
   Search,
+  ShieldCheck,
   Trash2,
   X,
 } from 'lucide-react';
@@ -62,6 +63,7 @@ interface ViewVariablesWindowProps {
   onUpdateGrid: (uid: number, patch: Partial<SerializedGridData>) => void;
   onOpenEntityVv: (uid: number) => void;
   onOpenLinkTool?: (sourceUid: number) => void;
+  onOpenAccessConfigurator?: (uid: number) => void;
   initialX: number;
   initialY: number;
   zIndex: number;
@@ -416,6 +418,7 @@ export function ViewVariablesWindow({
   onUpdateGrid,
   onOpenEntityVv,
   onOpenLinkTool,
+  onOpenAccessConfigurator,
   initialX,
   initialY,
   zIndex,
@@ -719,6 +722,16 @@ export function ViewVariablesWindow({
             </button>
             {isEntity && entity && (
               <>
+                {onOpenAccessConfigurator && (
+                  <button
+                    type="button"
+                    onClick={() => onOpenAccessConfigurator(entity.uid)}
+                    title={isRu ? 'Конфигуратор доступов (U)' : 'Access Configurator (U)'}
+                    className="h-6 w-6 flex items-center justify-center rounded-[2px] bg-[#362c16] hover:bg-[#4d3e1c] border border-[#8f7428] text-[#ffd966]"
+                  >
+                    <ShieldCheck className="w-3 h-3" />
+                  </button>
+                )}
                 {onOpenLinkTool && (entityProto?.sourcePorts?.length || entityProto?.sinkPorts?.length) && (
                   <button
                     type="button"
