@@ -12,6 +12,10 @@
 
 Быстрый **веб-редактор карт для Space Station 14**, который загружает прототипы, RSI-текстуры, декали, палитры, космический параллакс и локализации (`.ftl`) **напрямую из вашей локальной папки SS14** — без копирования ассетов, компиляции клиента и запуска игрового сервера.
 
+<p align="center">
+  <img src="docs/media/modes.gif" alt="Обзор режимов SS14 Mapper: обычный вид, свет, подпол T-Ray, декали и атмос" width="100%" />
+</p>
+
 ---
 
 ## Требования
@@ -46,6 +50,22 @@ npm run dev
 > SS14_ROOT=/path/to/space-station-14 SS14_LOCALE=ru-RU npm run dev
 > ```
 > Либо скопировать `ss14.config.example.json` в `ss14.config.json`.
+
+---
+
+## Скриншоты
+
+| Сущности и тайлы (`F5` / `F6`) | Декали, инструменты и атмос (`F8` / `F9`) |
+| :---: | :---: |
+| ![Сущности и тайлы](docs/media/hero.png) | ![Декали, инструменты и оверлеи Airtight/Atmos](docs/media/decals-tools.png) |
+
+| Рендер карты в изображение (PNG / WebP / JPEG) | Экспорт / импорт SS14 `.yml` v7 |
+| :---: | :---: |
+| ![Окно рендера карты](docs/media/render-modal.png) | ![Окно экспорта YAML v7](docs/media/yaml-modal.png) |
+
+| Динамический свет `PointLight` (`L`) | Подпол / T-Ray: кабели и трубы (`T`) |
+| :---: | :---: |
+| ![Анимация переключения освещения](docs/media/lighting-toggle.gif) | ![Режим подпола T-Ray](docs/media/subfloor.png) |
 
 ---
 

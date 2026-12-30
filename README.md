@@ -12,6 +12,10 @@
 
 A fast, standalone **web-based map editor for Space Station 14** that loads prototypes, RSI textures, decals, color palettes, space parallax, and Fluent (`.ftl`) localizations **directly from your local SS14 repository** — no asset copying, no compiling the game client, no waiting for server launch.
 
+<p align="center">
+  <img src="docs/media/modes.gif" alt="SS14 Mapper animated showcase: Normal, Lighting, Subfloor T-Ray, and Decals & Atmos" width="100%" />
+</p>
+
 ---
 
 ## Requirements
@@ -46,6 +50,22 @@ npm run dev
 > SS14_ROOT=/path/to/space-station-14 SS14_LOCALE=en-US npm run dev
 > ```
 > Or copy `ss14.config.example.json` to `ss14.config.json`.
+
+---
+
+## Screenshots
+
+| Spawn Entities & Tiles (`F5` / `F6`) | Decals, Tools & Atmos (`F8` / `F9`) |
+| :---: | :---: |
+| ![Spawn Entities and Tiles](docs/media/hero.png) | ![Decals, Tools, Airtight and Atmos overlays](docs/media/decals-tools.png) |
+
+| Map Image Renderer (PNG / WebP / JPEG) | SS14 Map `.yml` v7 Export / Import |
+| :---: | :---: |
+| ![Render Map to Image modal](docs/media/render-modal.png) | ![YAML v7 Export modal](docs/media/yaml-modal.png) |
+
+| Real-Time `PointLight` Shadows (`L`) | Subfloor / T-Ray Cables & Pipes (`T`) |
+| :---: | :---: |
+| ![Lighting toggle animation](docs/media/lighting-toggle.gif) | ![Subfloor T-Ray view](docs/media/subfloor.png) |
 
 ---
 
