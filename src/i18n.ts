@@ -387,6 +387,11 @@ const RU = {
   renderCopyPng: 'Копировать PNG',
   renderDownload: 'Скачать',
   renderWorking: 'Рендер...',
+  // Mirror & Ruler
+  mirrorTitle: 'Симметрия: Выкл → X → Y → XY (Shift+X / Shift+Y — ось по курсору)',
+  mirrorAria: 'Переключить режим симметрии',
+  rulerTitle: 'Линейка (M) — ЛКМ тянуть, Tab — привязка, ПКМ / Esc — сброс',
+  rulerAria: 'Инструмент линейка',
 };
 
 const EN: typeof RU = {
@@ -772,6 +777,11 @@ const EN: typeof RU = {
   renderCopyPng: 'Copy PNG',
   renderDownload: 'Download',
   renderWorking: 'Rendering...',
+  // Mirror & Ruler
+  mirrorTitle: 'Symmetry: Off → X → Y → XY (Shift+X / Shift+Y — snap axis to cursor)',
+  mirrorAria: 'Cycle symmetry mode',
+  rulerTitle: 'Ruler (M) — drag to measure, Tab — snap mode, RMB / Esc — clear',
+  rulerAria: 'Ruler tool',
 };
 
 export function getMessages(lang: UiLang) {

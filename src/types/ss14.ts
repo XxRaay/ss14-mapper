@@ -359,4 +359,5 @@ export type ActiveTool =
   | 'comp-apply'
   | 'device-link'
   | 'vv'
-  | 'access';
+  | 'access'
+  | 'ruler';

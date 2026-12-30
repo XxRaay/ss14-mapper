@@ -1,25 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import {
-  Blocks,
-  Bug,
-  Camera,
-  Eye,
-  FileCode2,
-  Grid3x3,
-  Layers,
-  Link2,
-  Pipette,
-  Redo2,
-  RefreshCw,
-  RotateCw,
-  Settings,
-  ShieldCheck,
-  Stamp,
-  Sun,
-  Trash2,
-  Undo2,
-  Wrench,
-} from 'lucide-react';
+import { RefreshCw } from 'lucide-react';
 import type {
   ActiveTool,
   ClipboardData,
@@ -57,6 +37,20 @@ import { DecalSpawnWindow } from './components/DecalSpawnWindow.tsx';
 import { ToolsWindow, type CompApplyMask } from './components/ToolsWindow.tsx';
 import { MapIOModal } from './components/MapIOModal.tsx';
 import { RenderMapModal } from './components/RenderMapModal.tsx';
+import { EditorHeader, Ss14LogoMark } from './components/EditorHeader.tsx';
+import {
+  getMirrorCopies,
+  mirrorCardinalRotation,
+  mirrorDecalAngle,
+  snapMirrorAxis,
+  type MirrorConfig,
+  type MirrorMode,
+} from './engine/mirror.ts';
+import {
+  snapRulerPoint,
+  type RulerSnap,
+  type RulerState,
+} from './engine/ruler.ts';
 import { DeviceLinkModal } from './components/DeviceLinkModal.tsx';
 import { AccessConfiguratorModal } from './components/AccessConfiguratorModal.tsx';
 import { ViewVariablesWindow, type VvTarget } from './components/ViewVariablesWindow.tsx';
@@ -110,16 +104,6 @@ const DEFAULT_LAYERS: LayerVisibility = {
   ambientDarkness: 0.72,
   atmosOverlay: false,
 };
-
-function Ss14LogoMark() {
-  return (
-    <svg viewBox="0 0 24 24" fill="none" className="w-5 h-5 shrink-0" aria-hidden="true">
-      <rect x="3" y="3" width="18" height="18" rx="3" stroke="currentColor" strokeWidth="1.75" />
-      <path d="M12 3v18M3 12h18" stroke="#a88b5e" strokeWidth="1.35" strokeOpacity="0.85" />
-      <rect x="9" y="9" width="6" height="6" rx="1" fill="#e6b812" />
-    </svg>
-  );
-}
 
 export default function App() {
   const [index, setIndex] = useState<SS14IndexPayload | null>(null);
@@ -245,6 +229,13 @@ export default function App() {
   const noiseDragRectRef = useRef<{ x0: number; y0: number; x1: number; y1: number } | null>(null);
   const selectingRef = useRef(false);
   const selectionRectRef = useRef<{ x0: number; y0: number; x1: number; y1: number } | null>(null);
+  const [mirrorMode, setMirrorMode] = useState<MirrorMode>('off');
+  const [mirrorAxisX, setMirrorAxisX] = useState(0);
+  const [mirrorAxisY, setMirrorAxisY] = useState(0);
+  const mirrorConfig: MirrorConfig = { mode: mirrorMode, axisX: mirrorAxisX, axisY: mirrorAxisY };
+  const [rulerSnap, setRulerSnap] = useState<RulerSnap>('centers');
+  const rulerRef = useRef<RulerState | null>(null);
+  const rulerDraggingRef = useRef(false);
 
   // Active tool & selections
   const [activeTool, setActiveTool] = useState<ActiveTool>('none');
@@ -385,6 +376,8 @@ export default function App() {
     copiedComp,
     compApplyMask,
     layers,
+    mirror: mirrorConfig,
+    rulerSnap,
   });
   stateRef.current = {
     activeTool,
@@ -429,6 +422,8 @@ export default function App() {
     copiedComp,
     compApplyMask,
     layers,
+    mirror: mirrorConfig,
+    rulerSnap,
   };
 
   // Spatial bucket helpers
@@ -610,6 +605,9 @@ export default function App() {
           })(),
           worldVersion: worldVersionRef.current,
           linkSourceUid: linkSourceUidRef.current,
+          mirror: s.mirror,
+          ruler: rulerRef.current,
+          rulerUnit: uiLang === 'ru' ? 'тайл.' : 'tiles',
           autoDecal: {
             presetId: s.autoDecalPresetId,
             color: s.autoDecalColor,
@@ -1066,7 +1064,7 @@ export default function App() {
   useEffect(() => {
     selectionRectRef.current = selectionRect;
     scheduleRender();
-  }, [activeTool, selectedEntity, selectedTile, selectedDecal, decalColor, decalUseColor, decalAngle, decalSnap, pipeColor, pipeLayer, rotation, tileBrushSize, showGrid, showSubfloor, selectionRect, clipboard, layers, autoDecalMode, autoDecalPresetId, autoDecalColor, autoDecalBoundary, autoDecalWearStyle, autoDecalWearDensity, autoDecalWearSeed, scheduleRender]);
+  }, [activeTool, selectedEntity, selectedTile, selectedDecal, decalColor, decalUseColor, decalAngle, decalSnap, pipeColor, pipeLayer, rotation, tileBrushSize, showGrid, showSubfloor, selectionRect, clipboard, layers, mirrorMode, mirrorAxisX, mirrorAxisY, autoDecalMode, autoDecalPresetId, autoDecalColor, autoDecalBoundary, autoDecalWearStyle, autoDecalWearDensity, autoDecalWearSeed, scheduleRender]);
 
   // Smooth WASD / Arrow panning loop
   useEffect(() => {
@@ -1178,13 +1176,22 @@ export default function App() {
       const baseWX = startActive ? gridBaseX(startActive) : 0;
       const baseWY = startActive ? gridBaseY(startActive) : 0;
 
-      // Compute world coordinates up front so a 3x3 brush stays aligned even if a grid is created/switched
+      // Compute world coordinates up front (expanded with active symmetry/mirror!) so multi-tile edits never drift
       const targets: Array<{ wx: number; wy: number; lx: number; ly: number }> = [];
+      const seenTargets = new Set<string>();
+      const mCfg = stateRef.current.mirror;
       for (let dy = -half; dy <= half; dy++) {
         for (let dx = -half; dx <= half; dx++) {
-          const lx = centerX + dx;
-          const ly = centerY + dy;
-          targets.push({ wx: baseWX + lx, wy: baseWY + ly, lx, ly });
+          const baseLX = centerX + dx;
+          const baseLY = centerY + dy;
+          for (const cp of getMirrorCopies(baseLX, baseLY, mCfg)) {
+            const lx = Math.round(cp.x);
+            const ly = Math.round(cp.y);
+            const key = tileKey(lx, ly);
+            if (seenTargets.has(key)) continue;
+            seenTargets.add(key);
+            targets.push({ wx: baseWX + lx, wy: baseWY + ly, lx, ly });
+          }
         }
       }
 
@@ -1270,16 +1277,22 @@ export default function App() {
       const baseWX = startActive ? gridBaseX(startActive) : 0;
       const baseWY = startActive ? gridBaseY(startActive) : 0;
 
-      // Resolve ALL coordinates into immutable world space BEFORE touching any grid!
-      const worldEntries = items.map(({ x, y, tileProto }) => {
-        const wx = baseWX + x;
-        const wy = baseWY + y;
-        const tile: PlacedTile | null =
-          !tileProto || tileProto.isSpace
-            ? null
-            : { id: tileProto.id, variant: hashTileVariant(wx, wy, tileProto.variants) };
-        return { wx, wy, tile };
-      });
+      // Resolve ALL coordinates (including active symmetry/mirror!) into immutable world space BEFORE touching any grid!
+      const mCfg = stateRef.current.mirror;
+      const worldEntries: Array<{ wx: number; wy: number; tile: PlacedTile | null }> = [];
+      for (const { x, y, tileProto } of items) {
+        for (const cp of getMirrorCopies(x, y, mCfg)) {
+          const lx = Math.round(cp.x);
+          const ly = Math.round(cp.y);
+          const wx = baseWX + lx;
+          const wy = baseWY + ly;
+          const tile: PlacedTile | null =
+            !tileProto || tileProto.isSpace
+              ? null
+              : { id: tileProto.id, variant: hashTileVariant(wx, wy, tileProto.variants) };
+          worldEntries.push({ wx, wy, tile });
+        }
+      }
 
       const prevSnapshot = cloneGridsSnapshot();
       const prevActiveUid = activeGridUidRef.current;
@@ -1391,10 +1404,6 @@ export default function App() {
 
   const placeEntityAt = useCallback(
     (px: number, py: number, proto: EntityProto, isDrag = false) => {
-      const tx = Math.round(px);
-      const ty = Math.round(py);
-      const k = tileKey(tx, ty);
-      const existingAtTile = [...(entityByTileRef.current.get(k) ?? [])];
       const s = stateRef.current;
 
       // Apply selected pipe layer variant (Alt1 / Alt2) automatically if available
@@ -1409,66 +1418,82 @@ export default function App() {
       const effPipeLayer: 0 | 1 | 2 = (targetProto.pipeLayer ?? 0) as 0 | 1 | 2;
       const effColor = targetProto.isPipe ? s.pipeColor : undefined;
 
-      // Prevent stacking duplicate entity on exact same spot (or update pipe color if clicked)
-      const sameSpot = existingAtTile.find(
-        (e) =>
-          e.protoId === targetProto.id &&
-          Math.abs(e.x - px) < 0.05 &&
-          Math.abs(e.y - py) < 0.05
-      );
-      if (sameSpot) {
-        if (!isDrag && (sameSpot.rotation !== s.rotation || (effColor && sameSpot.color !== effColor))) {
-          sameSpot.rotation = s.rotation;
-          sameSpot.rawRotRad = undefined;
-          if (effColor) sameSpot.color = effColor;
-          scheduleRender();
-        }
-        return;
-      }
+      const copies = getMirrorCopies(px, py, s.mirror);
+      let anyChanged = false;
 
-      // SS14 PlacementReplacement (walls replace walls, cables replace same-voltage cables, pipes replace same-layer pipes!)
-      if (s.replaceMode) {
-        for (const other of existingAtTile) {
-          if (Math.abs(other.x - px) > 0.2 || Math.abs(other.y - py) > 0.2) continue;
-          const otherProto = s.entityProtoMap.get(other.protoId);
-          if (!otherProto) continue;
-          const sameReplKey = targetProto.replacementKey && otherProto.replacementKey === targetProto.replacementKey;
-          const sameCableGroup =
-            targetProto.cableVis?.nodeGroup && otherProto.cableVis?.nodeGroup === targetProto.cableVis.nodeGroup;
-          const samePipeLayer =
-            targetProto.isPipe &&
-            otherProto.isPipe &&
-            (otherProto.pipeLayer ?? 0) === effPipeLayer;
-          if (sameReplKey || sameCableGroup || samePipeLayer) {
-            const idx = entitiesRef.current.findIndex((e) => e.uid === other.uid);
-            if (idx >= 0) {
-              const [rem] = entitiesRef.current.splice(idx, 1);
-              unindexEntityFromTile(rem);
-              recordOp({ kind: 'entity-remove', ent: rem });
+      for (const cp of copies) {
+        const cx = cp.x;
+        const cy = cp.y;
+        const tx = Math.round(cx);
+        const ty = Math.round(cy);
+        const k = tileKey(tx, ty);
+        const existingAtTile = [...(entityByTileRef.current.get(k) ?? [])];
+        const effRot = targetProto.noRot ? 0 : mirrorCardinalRotation(s.rotation, cp.flip);
+
+        // Prevent stacking duplicate entity on exact same spot (or update pipe color if clicked)
+        const sameSpot = existingAtTile.find(
+          (e) =>
+            e.protoId === targetProto.id &&
+            Math.abs(e.x - cx) < 0.05 &&
+            Math.abs(e.y - cy) < 0.05
+        );
+        if (sameSpot) {
+          if (!isDrag && (sameSpot.rotation !== effRot || (effColor && sameSpot.color !== effColor))) {
+            sameSpot.rotation = effRot;
+            sameSpot.rawRotRad = undefined;
+            if (effColor) sameSpot.color = effColor;
+            anyChanged = true;
+          }
+          continue;
+        }
+
+        // SS14 PlacementReplacement (walls replace walls, cables replace same-voltage cables, pipes replace same-layer pipes!)
+        if (s.replaceMode) {
+          for (const other of existingAtTile) {
+            if (Math.abs(other.x - cx) > 0.2 || Math.abs(other.y - cy) > 0.2) continue;
+            const otherProto = s.entityProtoMap.get(other.protoId);
+            if (!otherProto) continue;
+            const sameReplKey = targetProto.replacementKey && otherProto.replacementKey === targetProto.replacementKey;
+            const sameCableGroup =
+              targetProto.cableVis?.nodeGroup && otherProto.cableVis?.nodeGroup === targetProto.cableVis.nodeGroup;
+            const samePipeLayer =
+              targetProto.isPipe &&
+              otherProto.isPipe &&
+              (otherProto.pipeLayer ?? 0) === effPipeLayer;
+            if (sameReplKey || sameCableGroup || samePipeLayer) {
+              const idx = entitiesRef.current.findIndex((e) => e.uid === other.uid);
+              if (idx >= 0) {
+                const [rem] = entitiesRef.current.splice(idx, 1);
+                unindexEntityFromTile(rem);
+                recordOp({ kind: 'entity-remove', ent: rem });
+              }
             }
           }
         }
+
+        const ent: PlacedEntity = {
+          uid: nextUidRef.current++,
+          protoId: targetProto.id,
+          x: cx,
+          y: cy,
+          rotation: effRot,
+          color: effColor,
+        };
+        entitiesRef.current.push(ent);
+        indexEntityIntoTile(ent);
+        recordOp({ kind: 'entity-add', ent });
+        anyChanged = true;
+
+        // Auto-shape basic GasPipe* (Straight/Bend/TJunction/Fourway/Half) + neighbors on the same layer!
+        if (targetProto.isPipe && s.pipeAutoShape) {
+          autoShapeBasicPipesAround(tx, ty, effPipeLayer);
+        }
       }
 
-      const ent: PlacedEntity = {
-        uid: nextUidRef.current++,
-        protoId: targetProto.id,
-        x: px,
-        y: py,
-        rotation: targetProto.noRot ? 0 : s.rotation,
-        color: effColor,
-      };
-      entitiesRef.current.push(ent);
-      indexEntityIntoTile(ent);
-      recordOp({ kind: 'entity-add', ent });
-
-      // Auto-shape basic GasPipe* (Straight/Bend/TJunction/Fourway/Half) + neighbors on the same layer!
-      if (targetProto.isPipe && s.pipeAutoShape) {
-        autoShapeBasicPipesAround(tx, ty, effPipeLayer);
+      if (anyChanged) {
+        syncCountsAndHistory();
+        scheduleRender();
       }
-
-      syncCountsAndHistory();
-      scheduleRender();
     },
     [indexEntityIntoTile, unindexEntityFromTile, recordOp, autoShapeBasicPipesAround, syncCountsAndHistory, scheduleRender]
   );
@@ -1480,31 +1505,40 @@ export default function App() {
       const dy = s.decalSnap ? Math.floor(wy + 0.5) : Math.round(wy * 32) / 32;
       const effColor = s.decalUseColor || proto.defaultCustomColor ? s.decalColor : '#FFFFFF';
 
-      // Avoid stacking identical decal on exact same position & angle while dragging
-      const dup = decalsRef.current.some(
-        (d) =>
-          d.id === proto.id &&
-          Math.abs(d.x - dx) < 0.05 &&
-          Math.abs(d.y - dy) < 0.05 &&
-          d.angle === s.decalAngle &&
-          d.color === effColor
-      );
-      if (dup) return;
+      const copies = getMirrorCopies(dx, dy, s.mirror);
+      let anyAdded = false;
+      for (const cp of copies) {
+        const effAngle = mirrorDecalAngle(s.decalAngle, cp.flip);
+        // Avoid stacking identical decal on exact same position & angle while dragging
+        const dup = decalsRef.current.some(
+          (d) =>
+            d.id === proto.id &&
+            Math.abs(d.x - cp.x) < 0.05 &&
+            Math.abs(d.y - cp.y) < 0.05 &&
+            d.angle === effAngle &&
+            d.color === effColor
+        );
+        if (dup) continue;
 
-      const dec: PlacedDecal = {
-        uid: nextDecalUidRef.current++,
-        id: proto.id,
-        x: dx,
-        y: dy,
-        color: effColor,
-        angle: s.decalAngle,
-        zIndex: s.decalZIndex,
-        cleanable: s.decalCleanable,
-      };
-      decalsRef.current.push(dec);
-      recordOp({ kind: 'decal-add', dec });
-      syncCountsAndHistory();
-      scheduleRender();
+        const dec: PlacedDecal = {
+          uid: nextDecalUidRef.current++,
+          id: proto.id,
+          x: cp.x,
+          y: cp.y,
+          color: effColor,
+          angle: effAngle,
+          zIndex: s.decalZIndex,
+          cleanable: s.decalCleanable,
+        };
+        decalsRef.current.push(dec);
+        recordOp({ kind: 'decal-add', dec });
+        anyAdded = true;
+      }
+
+      if (anyAdded) {
+        syncCountsAndHistory();
+        scheduleRender();
+      }
     },
     [recordOp, syncCountsAndHistory, scheduleRender]
   );
@@ -2004,8 +2038,14 @@ export default function App() {
 
       const s = stateRef.current;
 
-      // RMB -> quick erase (entity, decal, or tile depending on tool)
+      // RMB -> clear ruler if ruler active, else quick erase
       if (e.button === 2) {
+        if (s.activeTool === 'ruler') {
+          rulerRef.current = null;
+          rulerDraggingRef.current = false;
+          scheduleRender();
+          return;
+        }
         ps.erasing = true;
         activeStrokeOpsRef.current = [];
         if (s.activeTool === 'auto-decal-brush') {
@@ -2046,6 +2086,13 @@ export default function App() {
       }
 
       if (e.button === 0) {
+        if (s.activeTool === 'ruler') {
+          const pt = snapRulerPoint(hover.worldX, hover.worldY, s.rulerSnap);
+          rulerRef.current = { start: pt, end: pt, fixed: false };
+          rulerDraggingRef.current = true;
+          scheduleRender();
+          return;
+        }
         if (s.activeTool === 'access') {
           const list = entityByTileRef.current.get(tileKey(hover.tileX, hover.tileY)) ?? [];
           const sorted = [...list].sort(
@@ -2303,6 +2350,12 @@ export default function App() {
         prev.x === hover.tileX && prev.y === hover.tileY ? prev : { x: hover.tileX, y: hover.tileY }
       );
 
+      if (rulerDraggingRef.current && rulerRef.current) {
+        const pt = snapRulerPoint(hover.worldX, hover.worldY, stateRef.current.rulerSnap);
+        rulerRef.current = { ...rulerRef.current, end: pt, fixed: false };
+        scheduleRender();
+        return;
+      }
       if (selectingRef.current && selectionRectRef.current) {
         selectionRectRef.current = { ...selectionRectRef.current, x1: hover.tileX, y1: hover.tileY };
         scheduleRender();
@@ -2409,6 +2462,13 @@ export default function App() {
   const handlePointerUp = useCallback(() => {
     const ps = pointerStateRef.current;
     const s = stateRef.current;
+
+    if (rulerDraggingRef.current && rulerRef.current) {
+      rulerDraggingRef.current = false;
+      rulerRef.current = { ...rulerRef.current, fixed: true };
+      scheduleRender();
+      return;
+    }
 
     if (selectingRef.current) {
       selectingRef.current = false;
@@ -2640,6 +2700,19 @@ export default function App() {
         setLayers((prev) => ({ ...prev, lightingEnabled: !prev.lightingEnabled }));
       } else if (e.code === 'KeyE') {
         setActiveTool((prev) => (prev === 'pick' ? (selectedEntity ? 'entity' : selectedTile ? 'tile' : 'none') : 'pick'));
+      } else if (e.code === 'KeyM' && !e.ctrlKey && !e.metaKey) {
+        setActiveTool((prev) => (prev === 'ruler' ? 'none' : 'ruler'));
+      } else if (e.code === 'KeyX' && e.shiftKey && !e.ctrlKey && !e.metaKey) {
+        setMirrorAxisX(snapMirrorAxis(hoverRef.current.worldX));
+        setMirrorMode((prev) => (prev === 'off' ? 'x' : prev));
+        scheduleRender();
+      } else if (e.code === 'KeyY' && e.shiftKey && !e.ctrlKey && !e.metaKey) {
+        setMirrorAxisY(snapMirrorAxis(hoverRef.current.worldY));
+        setMirrorMode((prev) => (prev === 'off' ? 'y' : prev));
+        scheduleRender();
+      } else if (e.code === 'Tab' && stateRef.current.activeTool === 'ruler') {
+        e.preventDefault();
+        setRulerSnap((prev) => (prev === 'centers' ? 'corners' : prev === 'corners' ? 'free' : 'centers'));
       } else if (e.code === 'KeyU' && !e.ctrlKey && !e.metaKey) {
         setActiveTool((prev) => (prev === 'access' ? 'none' : 'access'));
       } else if (e.code === 'KeyV' && !e.ctrlKey && !e.metaKey) {
@@ -2661,6 +2734,9 @@ export default function App() {
         setActiveTool('none');
         setLinkSourceUid(null);
         linkSourceUidRef.current = null;
+        rulerRef.current = null;
+        rulerDraggingRef.current = false;
+        scheduleRender();
       }
     };
 
@@ -2698,332 +2774,98 @@ export default function App() {
       />
 
       {/* Minimal SS14 NanoUI Top Bar */}
-      <header className="fixed top-0 left-0 right-0 h-10 z-40 px-2.5 bg-[#1b1c22]/92 border-b border-[#383c54] backdrop-blur-md flex items-center justify-between gap-2">
-        {/* Brand */}
-        <div className="flex items-center gap-2 min-w-0 shrink-0">
-          <Ss14LogoMark />
-          <span className="text-[13px] font-semibold tracking-tight text-[#fff5ee] whitespace-nowrap">
-            {t.appName}
-          </span>
-        </div>
-
-        {/* Center mapping controls */}
-        <nav className="flex items-center gap-1 min-w-0 shrink-0" aria-label={t.navAria}>
-          <button
-            type="button"
-            onClick={() =>
-              setShowF5((v) => {
-                const next = !v;
-                if (next) bringF5Front();
-                return next;
-              })
+      <EditorHeader
+        t={t}
+        showF5={showF5}
+        showF6={showF6}
+        showF8={showF8}
+        showF9={showF9}
+        onToggleF5={() =>
+          setShowF5((v) => {
+            const next = !v;
+            if (next) bringF5Front();
+            return next;
+          })
+        }
+        onToggleF6={() =>
+          setShowF6((v) => {
+            const next = !v;
+            if (next) bringF6Front();
+            return next;
+          })
+        }
+        onToggleF8={() =>
+          setShowF8((v) => {
+            const next = !v;
+            if (next) bringF8Front();
+            return next;
+          })
+        }
+        onToggleF9={() =>
+          setShowF9((v) => {
+            const next = !v;
+            if (next) bringF9Front();
+            return next;
+          })
+        }
+        rotation={rotation}
+        onRotate={() => setRotation((r) => (r + 1) % 4)}
+        activeTool={activeTool}
+        onTogglePick={() =>
+          setActiveTool((prev) =>
+            prev === 'pick' ? (selectedEntity ? 'entity' : selectedTile ? 'tile' : 'none') : 'pick'
+          )
+        }
+        onToggleLink={() =>
+          setActiveTool((prev) => {
+            const next = prev === 'device-link' ? 'none' : 'device-link';
+            if (next !== 'device-link') {
+              setLinkSourceUid(null);
+              linkSourceUidRef.current = null;
             }
-            aria-pressed={showF5}
-            className={`h-7 px-2 flex items-center gap-1 text-[11px] font-medium rounded-[2px] border transition-colors whitespace-nowrap active:scale-[0.97] ${
-              showF5
-                ? 'bg-[#3e6c45] border-[#5a9c64] text-[#fff5ee]'
-                : 'bg-[#2c2f42] hover:bg-[#3d415b] border-[#434763] text-[#d8dbe8]'
-            }`}
-          >
-            <Blocks className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
-            <span className="hidden md:inline">{t.entities}</span>
-            <kbd className="font-mono-ss14 text-[9px] px-1 rounded-[2px] bg-black/30 text-[#e8dcc2]">F5</kbd>
-          </button>
-
-          <button
-            type="button"
-            onClick={() =>
-              setShowF6((v) => {
-                const next = !v;
-                if (next) bringF6Front();
-                return next;
-              })
+            return next;
+          })
+        }
+        onToggleAccess={() => setActiveTool((prev) => (prev === 'access' ? 'none' : 'access'))}
+        onToggleVv={() => setActiveTool((prev) => (prev === 'vv' ? 'none' : 'vv'))}
+        onToggleRuler={() => setActiveTool((prev) => (prev === 'ruler' ? 'none' : 'ruler'))}
+        mirrorMode={mirrorMode}
+        onCycleMirror={() => {
+          setMirrorMode((prev) => {
+            const next: MirrorMode = prev === 'off' ? 'x' : prev === 'x' ? 'y' : prev === 'y' ? 'both' : 'off';
+            if (prev === 'off') {
+              setMirrorAxisX(snapMirrorAxis(camRef.current.x));
+              setMirrorAxisY(snapMirrorAxis(camRef.current.y));
             }
-            aria-pressed={showF6}
-            className={`h-7 px-2 flex items-center gap-1 text-[11px] font-medium rounded-[2px] border transition-colors whitespace-nowrap active:scale-[0.97] ${
-              showF6
-                ? 'bg-[#3e6c45] border-[#5a9c64] text-[#fff5ee]'
-                : 'bg-[#2c2f42] hover:bg-[#3d415b] border-[#434763] text-[#d8dbe8]'
-            }`}
-          >
-            <Layers className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
-            <span className="hidden md:inline">{t.tiles}</span>
-            <kbd className="font-mono-ss14 text-[9px] px-1 rounded-[2px] bg-black/30 text-[#e8dcc2]">F6</kbd>
-          </button>
-
-          <button
-            type="button"
-            onClick={() =>
-              setShowF8((v) => {
-                const next = !v;
-                if (next) bringF8Front();
-                return next;
-              })
-            }
-            aria-pressed={showF8}
-            className={`h-7 px-2 flex items-center gap-1 text-[11px] font-medium rounded-[2px] border transition-colors whitespace-nowrap active:scale-[0.97] ${
-              showF8
-                ? 'bg-[#3e6c45] border-[#5a9c64] text-[#fff5ee]'
-                : 'bg-[#2c2f42] hover:bg-[#3d415b] border-[#434763] text-[#d8dbe8]'
-            }`}
-          >
-            <Stamp className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
-            <span className="hidden md:inline">{t.decals}</span>
-            <kbd className="font-mono-ss14 text-[9px] px-1 rounded-[2px] bg-black/30 text-[#e8dcc2]">F8</kbd>
-          </button>
-
-          <button
-            type="button"
-            onClick={() =>
-              setShowF9((v) => {
-                const next = !v;
-                if (next) bringF9Front();
-                return next;
-              })
-            }
-            aria-pressed={showF9}
-            title={t.toolsTitle}
-            className={`h-7 px-2 flex items-center gap-1 text-[11px] font-medium rounded-[2px] border transition-colors whitespace-nowrap active:scale-[0.97] ${
-              showF9
-                ? 'bg-[#3e6c45] border-[#5a9c64] text-[#fff5ee]'
-                : 'bg-[#2c2f42] hover:bg-[#3d415b] border-[#434763] text-[#d8dbe8]'
-            }`}
-          >
-            <Wrench className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
-            <span className="hidden lg:inline">{t.tools}</span>
-            <kbd className="font-mono-ss14 text-[9px] px-1 rounded-[2px] bg-black/30 text-[#e8dcc2]">F9</kbd>
-          </button>
-
-          <span className="w-px h-5 bg-[#383c54] mx-0.5 shrink-0" aria-hidden="true" />
-
-          <button
-            type="button"
-            onClick={() => setRotation((r) => (r + 1) % 4)}
-            title={t.rotateTitle}
-            aria-label={t.rotateAria}
-            className="h-7 px-1.5 flex items-center gap-1 text-[11px] rounded-[2px] bg-[#262938] hover:bg-[#363a50] border border-[#3c4059] text-[#d8dbe8] transition-colors whitespace-nowrap active:scale-[0.97]"
-          >
-            <RotateCw className="w-3.5 h-3.5" aria-hidden="true" />
-            <span className="hidden lg:inline font-mono-ss14 text-[10px]">{rotation * 90}°</span>
-          </button>
-
-          <button
-            type="button"
-            onClick={() =>
-              setActiveTool((prev) =>
-                prev === 'pick' ? (selectedEntity ? 'entity' : selectedTile ? 'tile' : 'none') : 'pick'
-              )
-            }
-            aria-pressed={activeTool === 'pick'}
-            title={t.pickTitle}
-            aria-label={t.pickAria}
-            className={`h-7 w-7 flex items-center justify-center rounded-[2px] border transition-colors active:scale-[0.97] ${
-              activeTool === 'pick'
-                ? 'bg-[#3e6c45] border-[#5a9c64] text-[#fff5ee]'
-                : 'bg-[#262938] hover:bg-[#363a50] border-[#3c4059] text-[#d8dbe8]'
-            }`}
-          >
-            <Pipette className="w-3.5 h-3.5" aria-hidden="true" />
-          </button>
-
-          <button
-            type="button"
-            onClick={() =>
-              setActiveTool((prev) => {
-                const next = prev === 'device-link' ? 'none' : 'device-link';
-                if (next !== 'device-link') {
-                  setLinkSourceUid(null);
-                  linkSourceUidRef.current = null;
-                }
-                return next;
-              })
-            }
-            aria-pressed={activeTool === 'device-link'}
-            title={t.linkTitle}
-            aria-label={t.linkAria}
-            className={`h-7 w-7 flex items-center justify-center rounded-[2px] border transition-colors active:scale-[0.97] ${
-              activeTool === 'device-link'
-                ? 'bg-[#1f4f5c] border-[#00FFFF] text-[#d9ffff]'
-                : 'bg-[#262938] hover:bg-[#363a50] border-[#3c4059] text-[#d8dbe8]'
-            }`}
-          >
-            <Link2 className="w-3.5 h-3.5" aria-hidden="true" />
-          </button>
-
-          <button
-            type="button"
-            onClick={() => setActiveTool((prev) => (prev === 'access' ? 'none' : 'access'))}
-            aria-pressed={activeTool === 'access'}
-            title={t.accessTitle}
-            aria-label={t.accessAria}
-            className={`h-7 w-7 flex items-center justify-center rounded-[2px] border transition-colors active:scale-[0.97] ${
-              activeTool === 'access'
-                ? 'bg-[#4f3b18] border-[#f5b041] text-[#fff1cc]'
-                : 'bg-[#262938] hover:bg-[#363a50] border-[#3c4059] text-[#f5c26b]'
-            }`}
-          >
-            <ShieldCheck className="w-3.5 h-3.5" aria-hidden="true" />
-          </button>
-
-          <button
-            type="button"
-            onClick={() => setActiveTool((prev) => (prev === 'vv' ? 'none' : 'vv'))}
-            aria-pressed={activeTool === 'vv'}
-            title={t.vvTitle}
-            aria-label={t.vvAria}
-            className={`h-7 px-2 flex items-center justify-center gap-1 rounded-[2px] border text-[11px] font-mono-ss14 font-semibold transition-colors active:scale-[0.97] ${
-              activeTool === 'vv'
-                ? 'bg-[#4f4318] border-[#ffd966] text-[#fff6cc]'
-                : 'bg-[#262938] hover:bg-[#363a50] border-[#3c4059] text-[#ffd966]'
-            }`}
-          >
-            <Bug className="w-3.5 h-3.5" aria-hidden="true" />
-            <span>VV</span>
-          </button>
-
-          <button
-            type="button"
-            onClick={() => setShowGrid((g) => !g)}
-            aria-pressed={showGrid}
-            title={t.gridTitle}
-            aria-label={t.gridAria}
-            className={`h-7 w-7 flex items-center justify-center rounded-[2px] border transition-colors active:scale-[0.97] ${
-              showGrid
-                ? 'bg-[#464966] border-[#a88b5e] text-[#fff5ee]'
-                : 'bg-[#262938] hover:bg-[#363a50] border-[#3c4059] text-[#9fa4b8]'
-            }`}
-          >
-            <Grid3x3 className="w-3.5 h-3.5" aria-hidden="true" />
-          </button>
-
-          <button
-            type="button"
-            onClick={() => setLayers((prev) => ({ ...prev, lightingEnabled: !prev.lightingEnabled }))}
-            aria-pressed={layers.lightingEnabled}
-            title={t.lightTitle}
-            aria-label={t.lightAria}
-            className={`h-7 w-7 flex items-center justify-center rounded-[2px] border transition-colors active:scale-[0.97] ${
-              layers.lightingEnabled
-                ? 'bg-[#4f4324] border-[#e6b812] text-[#ffd966]'
-                : 'bg-[#262938] hover:bg-[#363a50] border-[#3c4059] text-[#9fa4b8]'
-            }`}
-          >
-            <Sun className="w-3.5 h-3.5" aria-hidden="true" />
-          </button>
-
-          <button
-            type="button"
-            onClick={() => setShowSubfloor((s) => !s)}
-            aria-pressed={showSubfloor}
-            title={t.subfloorTitle}
-            aria-label={t.subfloorAria}
-            className={`h-7 px-1.5 flex items-center gap-1 text-[11px] rounded-[2px] border transition-colors whitespace-nowrap active:scale-[0.97] ${
-              showSubfloor
-                ? 'bg-[#464966] border-[#a88b5e] text-[#fff5ee]'
-                : 'bg-[#262938] hover:bg-[#363a50] border-[#3c4059] text-[#9fa4b8]'
-            }`}
-          >
-            <Eye className="w-3.5 h-3.5" aria-hidden="true" />
-            <span className="hidden lg:inline">{t.subfloor}</span>
-          </button>
-
-          <span className="w-px h-5 bg-[#383c54] mx-1 shrink-0" aria-hidden="true" />
-
-          <button
-            type="button"
-            onClick={handleUndo}
-            disabled={historySizes.undo === 0}
-            title={t.undoTitle}
-            aria-label={t.undoAria}
-            className="h-7 w-7 flex items-center justify-center rounded-[2px] bg-[#262938] hover:bg-[#363a50] disabled:opacity-35 disabled:pointer-events-none border border-[#3c4059] text-[#d8dbe8] transition-colors"
-          >
-            <Undo2 className="w-3.5 h-3.5" aria-hidden="true" />
-          </button>
-          <button
-            type="button"
-            onClick={handleRedo}
-            disabled={historySizes.redo === 0}
-            title={t.redoTitle}
-            aria-label={t.redoAria}
-            className="h-7 w-7 flex items-center justify-center rounded-[2px] bg-[#262938] hover:bg-[#363a50] disabled:opacity-35 disabled:pointer-events-none border border-[#3c4059] text-[#d8dbe8] transition-colors"
-          >
-            <Redo2 className="w-3.5 h-3.5" aria-hidden="true" />
-          </button>
-        </nav>
-
-        {/* Right telemetry */}
-        <div className="flex items-center gap-2 shrink-0 text-[11px] font-mono-ss14 tabular-nums text-[#b6bcda]">
-          <span className="hidden 2xl:inline text-[#8d93b0] whitespace-nowrap">
-            {t.statsLine(counts.tiles, counts.decals, counts.entities)}
-            {saveError ? (
-              <span className="ml-2 text-[#ff7b7b]" title={`${t.saveErrorTitle}: ${saveError}`}>● {t.saveError}</span>
-            ) : (
-              savedNotice && <span className="ml-2 text-[#7ee08f]" title={t.savedTitle}>● {t.saved}</span>
-            )}
-          </span>
-          <button
-            type="button"
-            onClick={() => setShowRenderModal(true)}
-            disabled={counts.tiles === 0 && counts.decals === 0 && counts.entities === 0 && gridsSummary.length === 0}
-            title={t.renderTitle}
-            aria-label={t.renderAria}
-            className="h-7 px-1.5 flex items-center gap-1 rounded-[2px] border border-[#4a5275] bg-[#242a3d] hover:bg-[#323a54] disabled:opacity-35 disabled:pointer-events-none text-[10px] font-mono-ss14 text-[#b8d0ff] transition-colors shrink-0"
-          >
-            <Camera className="w-3.5 h-3.5" aria-hidden="true" />
-            <span className="hidden lg:inline">{t.renderButton}</span>
-          </button>
-          <button
-            type="button"
-            onClick={() => setMapIOMode('export')}
-            title={t.yamlTitle}
-            aria-label={t.yamlAria}
-            className="h-7 px-1.5 flex items-center gap-1 rounded-[2px] border border-[#4a5275] bg-[#242a3d] hover:bg-[#323a54] text-[10px] font-mono-ss14 text-[#b8d0ff] transition-colors shrink-0"
-          >
-            <FileCode2 className="w-3.5 h-3.5" aria-hidden="true" />
-            <span className="hidden lg:inline">YAML</span>
-          </button>
-          <button
-            type="button"
-            onClick={handleClearMap}
-            disabled={counts.tiles === 0 && counts.decals === 0 && counts.entities === 0}
-            title={clearConfirm ? t.clearConfirmTitle : t.clearMap}
-            aria-label={t.clearMap}
-            className={`h-7 px-1.5 flex items-center gap-1 rounded-[2px] border text-[10px] transition-colors disabled:opacity-30 disabled:pointer-events-none ${
-              clearConfirm
-                ? 'bg-[#ab3232] border-[#ff6b6b] text-[#fff5ee]'
-                : 'bg-[#262938] hover:bg-[#4f2626] border-[#3c4059] text-[#b6bcda] hover:text-[#ffb4b4]'
-            }`}
-          >
-            <Trash2 className="w-3.5 h-3.5" aria-hidden="true" />
-            {clearConfirm && <span>{t.clearConfirm}</span>}
-          </button>
-          <span className="px-1.5 py-0.5 rounded-[2px] bg-[#13141a] border border-[#333850]">
-            {cursorCoords.x}, {cursorCoords.y}
-          </span>
-          <span className="hidden md:inline px-1.5 py-0.5 rounded-[2px] bg-[#13141a] border border-[#333850]">
-            {zoomPercent}%
-          </span>
-          <button
-            type="button"
-            onClick={() => setShowSettings(true)}
-            title={t.settingsTitle}
-            aria-label={t.settingsTitle}
-            className="h-7 w-7 flex items-center justify-center rounded-[2px] bg-[#262938] hover:bg-[#363a50] border border-[#3c4059] text-[#d8dbe8] transition-colors"
-          >
-            <Settings className="w-3.5 h-3.5" aria-hidden="true" />
-          </button>
-          <button
-            type="button"
-            onClick={() => loadIndex(true)}
-            disabled={reloading || needsSetup}
-            title={t.reloadTitle}
-            aria-label={t.reloadTitle}
-            className="h-7 w-7 flex items-center justify-center rounded-[2px] bg-[#262938] hover:bg-[#363a50] disabled:opacity-50 border border-[#3c4059] text-[#d8dbe8] transition-colors"
-          >
-            <RefreshCw className={`w-3.5 h-3.5 ${reloading ? 'animate-spin' : ''}`} aria-hidden="true" />
-          </button>
-        </div>
-      </header>
+            return next;
+          });
+          scheduleRender();
+        }}
+        showGrid={showGrid}
+        onToggleGrid={() => setShowGrid((g) => !g)}
+        lightingEnabled={layers.lightingEnabled}
+        onToggleLighting={() => setLayers((prev) => ({ ...prev, lightingEnabled: !prev.lightingEnabled }))}
+        showSubfloor={showSubfloor}
+        onToggleSubfloor={() => setShowSubfloor((s) => !s)}
+        canUndo={historySizes.undo > 0}
+        canRedo={historySizes.redo > 0}
+        onUndo={handleUndo}
+        onRedo={handleRedo}
+        counts={counts}
+        gridsCount={gridsSummary.length}
+        saveError={saveError}
+        savedNotice={savedNotice}
+        onOpenRender={() => setShowRenderModal(true)}
+        onOpenYaml={() => setMapIOMode('export')}
+        clearConfirm={clearConfirm}
+        onClearMap={handleClearMap}
+        cursorCoords={cursorCoords}
+        zoomPercent={zoomPercent}
+        onOpenSettings={() => setShowSettings(true)}
+        onReload={() => loadIndex(true)}
+        reloading={reloading}
+        needsSetup={needsSetup}
+      />
 
       {/* Loading / Error / Setup overlays */}
       {loading && (

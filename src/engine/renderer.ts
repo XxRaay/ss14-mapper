@@ -120,6 +120,8 @@ import type { SS14ParallaxRenderer } from './parallax.ts';
 import { drawSmoothedEntity, type TileLookup } from './smoothing.ts';
 import { spriteCache } from './sprites.ts';
 import { collectAllLinksForGrid } from './deviceLink.ts';
+import { drawMirrorAxes, type MirrorConfig } from './mirror.ts';
+import { drawRulerOverlay, type RulerState } from './ruler.ts';
 
 export interface CameraState {
   x: number; // world units (East +X)
@@ -167,6 +169,9 @@ export interface RenderOptions {
   exportMode?: boolean;
   backgroundMode?: 'parallax' | 'transparent' | 'color';
   backgroundColor?: string;
+  mirror?: MirrorConfig;
+  ruler?: RulerState | null;
+  rulerUnit?: string;
   autoDecal?: {
     presetId: string;
     color: string;
@@ -1586,5 +1591,15 @@ export function renderMapperCanvas(
     ctx.fillStyle = '#ffd966';
     ctx.fillText(label, sx + 4, Math.max(12, sy - 6));
     ctx.restore();
+  }
+
+  // 10. Symmetry / Mirror axis guides (hidden on image export)
+  if (!opts.exportMode && opts.mirror && opts.mirror.mode !== 'off') {
+    drawMirrorAxes(ctx, viewW, viewH, worldToScreenX, worldToScreenY, opts.mirror);
+  }
+
+  // 11. Ruler measurement overlay (hidden on image export)
+  if (!opts.exportMode && opts.ruler) {
+    drawRulerOverlay(ctx, worldToScreenX, worldToScreenY, opts.ruler, opts.rulerUnit);
   }
 }
