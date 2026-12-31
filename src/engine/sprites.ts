@@ -58,6 +58,8 @@ class SpriteCacheManager {
   private tintedFrames = new Map<string, HTMLCanvasElement>();
   private frameRectCache = new Map<string, { sx: number; sy: number; sw: number; sh: number }>();
   private metaStateMapCache = new Map<string, Map<string, RsiStateMeta>>();
+  private metaWeakInfo = new WeakMap<RsiMeta, { id: number; byName: Map<string, RsiStateMeta> }>();
+  private nextMetaId = 1;
   private onAssetLoadedListeners = new Set<() => void>();
   private notifyScheduled = false;
   private assetScope = '';
@@ -186,6 +188,19 @@ class SpriteCacheManager {
     return undefined;
   }
 
+  private getMetaInfo(meta: RsiMeta): { id: number; byName: Map<string, RsiStateMeta> } {
+    let info = this.metaWeakInfo.get(meta);
+    if (!info) {
+      const byName = new Map<string, RsiStateMeta>();
+      if (Array.isArray(meta.states)) {
+        for (const s of meta.states) byName.set(s.name, s);
+      }
+      info = { id: this.nextMetaId++, byName };
+      this.metaWeakInfo.set(meta, info);
+    }
+    return info;
+  }
+
   /**
    * Compute source rect (sx, sy, sw, sh) inside an RSI state PNG for a given direction (memoized O(1)!).
    */
@@ -199,11 +214,12 @@ class SpriteCacheManager {
     const fh = meta?.size?.y || 32;
     const w = img.naturalWidth;
     const h = img.naturalHeight;
-    const cacheKey = `${w}x${h}|${fw}x${fh}|${stateName}|${dir}`;
+    const metaInfo = meta ? this.getMetaInfo(meta) : null;
+    const cacheKey = `${metaInfo ? metaInfo.id : 0}|${w}x${h}|${fw}x${fh}|${stateName}|${dir}`;
     const hit = this.frameRectCache.get(cacheKey);
-    if (hit && !meta) return hit;
+    if (hit) return hit;
 
-    const st = meta?.states?.find((s) => s.name === stateName);
+    const st = metaInfo?.byName.get(stateName);
     const dirs = st?.directions ?? 1;
 
     // Animated sprites can have multiple frames per direction; take frame 0 of each dir.
@@ -226,7 +242,10 @@ class SpriteCacheManager {
         ? { sx: 0, sy: 0, sw: Math.min(fw, w), sh: Math.min(fh, h) }
         : { sx: col * fw, sy: row * fh, sw: fw, sh: fh };
 
-    if (!meta && this.frameRectCache.size < 8000) {
+    if (meta !== undefined) {
+      if (this.frameRectCache.size >= 16000) {
+        this.frameRectCache.clear();
+      }
       this.frameRectCache.set(cacheKey, res);
     }
     return res;
@@ -253,6 +272,7 @@ class SpriteCacheManager {
     dh: number,
     color?: string
   ) {
+    if (sw <= 0 || sh <= 0 || dw <= 0 || dh <= 0) return;
     const loaded = this.getImage(texPath);
     if (!loaded || !loaded.ok) return;
 

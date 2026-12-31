@@ -1,4 +1,5 @@
 import type { ClipboardData, EntityProto, PlacedDecal, PlacedEntity, PlacedTile } from '../types/ss14.ts';
+import { deepClone, isPlainObject } from './vv.ts';
 
 export interface SelectionRect {
   x0: number;
@@ -44,10 +45,19 @@ export function buildClipboardFromSelection(
   const cbEntities: ClipboardData['entities'] = [];
   for (const e of entities) {
     if (e.x >= minX - 0.5 && e.x <= maxX + 0.5 && e.y >= minY - 0.5 && e.y <= maxY + 0.5) {
+      const entPayload: Omit<PlacedEntity, 'uid' | 'x' | 'y'> = {
+        protoId: e.protoId,
+        rotation: e.rotation,
+        ...(e.color !== undefined ? { color: e.color } : {}),
+        ...(e.rawRotRad !== undefined ? { rawRotRad: e.rawRotRad } : {}),
+        ...(e.rawComponents ? { rawComponents: deepClone(e.rawComponents) } : {}),
+        ...(e.missingComponents ? { missingComponents: [...e.missingComponents] } : {}),
+      };
       cbEntities.push({
         dx: e.x - minX,
         dy: e.y - minY,
-        ent: { protoId: e.protoId, rotation: e.rotation, color: e.color },
+        sourceUid: e.uid,
+        ent: entPayload,
       });
     }
   }
@@ -59,6 +69,61 @@ export function buildClipboardFromSelection(
     decals: cbDecals,
     entities: cbEntities,
   };
+}
+
+/**
+ * Instantiate clipboard entities with newly allocated UIDs, remapping internal
+ * `DeviceLinkSource.linkedPorts` between copied entities and stripping links to uncopied UIDs.
+ */
+export function instantiateClipboardEntities(
+  cbEntities: ClipboardData['entities'],
+  allocEntUid: () => number
+): PlacedEntity[] {
+  const uidRemap = new Map<number, number>();
+  const created: PlacedEntity[] = cbEntities.map((item) => {
+    const newUid = allocEntUid();
+    if (item.sourceUid !== undefined) {
+      uidRemap.set(item.sourceUid, newUid);
+    }
+    return {
+      uid: newUid,
+      ...item.ent,
+      origUid: undefined, // freshly pasted entities should not alias original YAML UIDs
+      rawComponents: item.ent.rawComponents ? deepClone(item.ent.rawComponents) : undefined,
+      missingComponents: item.ent.missingComponents ? [...item.ent.missingComponents] : undefined,
+      x: item.dx,
+      y: item.dy,
+    };
+  });
+
+  // Remap internal DeviceLinkSource links within the pasted group; strip external dangling links
+  for (const ent of created) {
+    if (!ent.rawComponents) continue;
+    const nextComps: Record<string, any>[] = [];
+    for (const comp of ent.rawComponents) {
+      if (comp?.type === 'DeviceLinkSource' && isPlainObject(comp.linkedPorts)) {
+        const nextLinked: Record<string, any> = {};
+        for (const [oldSinkStr, pairs] of Object.entries(comp.linkedPorts)) {
+          const mappedSink = uidRemap.get(Number(oldSinkStr));
+          if (mappedSink !== undefined) {
+            nextLinked[String(mappedSink)] = deepClone(pairs);
+          }
+        }
+        if (Object.keys(nextLinked).length > 0) {
+          nextComps.push({ ...comp, linkedPorts: nextLinked });
+        } else {
+          const rest = { ...comp };
+          delete rest.linkedPorts;
+          if (Object.keys(rest).length > 1) nextComps.push(rest);
+        }
+      } else {
+        nextComps.push(comp);
+      }
+    }
+    ent.rawComponents = nextComps.length > 0 ? nextComps : undefined;
+  }
+
+  return created;
 }
 
 /** Rotate clipboard 90° clockwise around bounding box: (dx, dy) -> (dy, W - 1 - dx) */
@@ -74,14 +139,20 @@ export function rotateClipboardData(
     decals: prev.decals.map((d) => ({
       dx: d.dy,
       dy: W - 1 - d.dx,
-      dec: { ...d.dec, angle: (d.dec.angle + 90) % 360 },
+      dec: { ...d.dec, angle: (((d.dec.angle + 90) % 360) + 360) % 360 },
     })),
     entities: prev.entities.map((e) => {
       const ep = entityProtoMap.get(e.ent.protoId);
+      const rotatable = !ep?.noRot;
       return {
         dx: e.dy,
         dy: W - 1 - e.dx,
-        ent: { ...e.ent, rotation: ep?.noRot ? 0 : (e.ent.rotation + 1) % 4 },
+        ...(e.sourceUid !== undefined ? { sourceUid: e.sourceUid } : {}),
+        ent: {
+          ...e.ent,
+          rotation: rotatable ? (e.ent.rotation + 1) % 4 : 0,
+          ...(rotatable ? { rawRotRad: undefined } : {}),
+        },
       };
     }),
   };

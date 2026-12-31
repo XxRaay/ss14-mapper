@@ -1,5 +1,4 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { RefreshCw } from 'lucide-react';
 import type {
   ActiveTool,
   ClipboardData,
@@ -82,12 +81,17 @@ import {
   type AutoTrimMode,
   type AutoWearStyle,
 } from './engine/autoDecal.ts';
-import { DecalIcon, EntityIcon, TileIcon } from './components/SpritePreview.tsx';
-import { cloneGridsForSnapshot, pushHistoryEntry, type HistoryEntry } from './engine/history.ts';
-import { buildClipboardFromSelection, rotateClipboardData } from './engine/clipboardOps.ts';
+import { ToolStatusChip } from './components/ToolStatusChip.tsx';
+import { cloneGridsForSnapshot, type HistoryEntry } from './engine/history.ts';
+import {
+  buildClipboardFromSelection,
+  instantiateClipboardEntities,
+  rotateClipboardData,
+} from './engine/clipboardOps.ts';
 import { loadFavs, saveFavs } from './engine/mapStorage.ts';
 import { useMapAutosave } from './hooks/useMapAutosave.ts';
 import { useMapHistory } from './hooks/useMapHistory.ts';
+import { useEditorShortcuts } from './hooks/useEditorShortcuts.ts';
 
 const DEFAULT_LAYERS: LayerVisibility = {
   tiles: true,
@@ -197,6 +201,7 @@ export default function App() {
     }
   });
   const [clearConfirm, setClearConfirm] = useState(false);
+  const clearConfirmTimerRef = useRef<number | null>(null);
   const [mapIOMode, setMapIOMode] = useState<'export' | 'import' | null>(null);
   const [showRenderModal, setShowRenderModal] = useState(false);
   const [linkSourceUid, setLinkSourceUid] = useState<number | null>(null);
@@ -239,6 +244,10 @@ export default function App() {
 
   // Active tool & selections
   const [activeTool, setActiveTool] = useState<ActiveTool>('none');
+  const activeToolRef = useRef<ActiveTool>('none');
+  activeToolRef.current = activeTool;
+  const clipboardRef = useRef<ClipboardData | null>(null);
+  clipboardRef.current = clipboard;
   const [selectedEntity, setSelectedEntity] = useState<EntityProto | null>(null);
   const [selectedTile, setSelectedTile] = useState<TileProto | null>(null);
   const [selectedDecal, setSelectedDecal] = useState<DecalProto | null>(null);
@@ -623,11 +632,29 @@ export default function App() {
   }, []);
   scheduleRenderRef.current = scheduleRender;
 
+  useEffect(() => {
+    return () => {
+      if (clearConfirmTimerRef.current !== null) {
+        window.clearTimeout(clearConfirmTimerRef.current);
+      }
+    };
+  }, []);
+
   const handleClearMap = useCallback(() => {
     if (!clearConfirm) {
       setClearConfirm(true);
-      window.setTimeout(() => setClearConfirm(false), 3000);
+      if (clearConfirmTimerRef.current !== null) {
+        window.clearTimeout(clearConfirmTimerRef.current);
+      }
+      clearConfirmTimerRef.current = window.setTimeout(() => {
+        clearConfirmTimerRef.current = null;
+        setClearConfirm(false);
+      }, 3000);
       return;
+    }
+    if (clearConfirmTimerRef.current !== null) {
+      window.clearTimeout(clearConfirmTimerRef.current);
+      clearConfirmTimerRef.current = null;
     }
     setClearConfirm(false);
     const prevActive = gridsListRef.current.find((g) => g.uid === activeGridUidRef.current);
@@ -751,8 +778,47 @@ export default function App() {
   );
   applyGridsStateRef.current = applyGridsState;
 
+  /**
+   * Ensure at least one active MapGrid exists before placing an entity or decal on an empty map.
+   * Prevents catastrophic data loss when mappers place walls/machinery/decals before placing the first floor tile!
+   */
+  const ensureActiveGridForNonTile = useCallback(() => {
+    if (
+      gridsListRef.current.length > 0 &&
+      gridsListRef.current.some((g) => g.uid === activeGridUidRef.current)
+    ) {
+      return;
+    }
+    const prevSnapshot = cloneGridsSnapshot();
+    const prevActiveUid = activeGridUidRef.current;
+    const maxUid = gridsListRef.current.reduce((m, g) => Math.max(m, g.uid), 1);
+    const newUid = maxUid + 1;
+    const starterGrid: SerializedGridData = {
+      uid: newUid,
+      name: `grid-${newUid}`,
+      offsetX: 0,
+      offsetY: 0,
+      isShuttle: false,
+      hasAtmos: true,
+      visible: true,
+      tiles: new Map(),
+      decals: [],
+      entities: [],
+    };
+    const nextGrids = [...gridsListRef.current, starterGrid];
+    applyGridsState(nextGrids, newUid);
+    recordOp({
+      kind: 'grid-snapshot',
+      prevGrids: prevSnapshot,
+      prevActiveUid,
+      nextGrids: cloneGridsSnapshot(),
+      nextActiveUid: newUid,
+    });
+  }, [cloneGridsSnapshot, applyGridsState, recordOp]);
+
   const handleAddGrid = useCallback(() => {
-    flushActiveGridToList();
+    const prevSnapshot = cloneGridsSnapshot();
+    const prevActiveUid = activeGridUidRef.current;
     const maxUid = gridsListRef.current.reduce((m, g) => Math.max(m, g.uid), 1);
     const newUid = maxUid + 1;
     const newGrid: SerializedGridData = {
@@ -767,10 +833,19 @@ export default function App() {
       decals: [],
       entities: [],
     };
-    gridsListRef.current.push(newGrid);
-    handleSelectGrid(newUid);
-    scheduleSaveMap();
-  }, [flushActiveGridToList, handleSelectGrid, scheduleSaveMap]);
+    const nextGrids = [...gridsListRef.current, newGrid];
+    applyGridsState(nextGrids, newUid);
+    recordOp({
+      kind: 'grid-snapshot',
+      prevGrids: prevSnapshot,
+      prevActiveUid,
+      nextGrids: cloneGridsSnapshot(),
+      nextActiveUid: newUid,
+    });
+    setSelectionRect(null);
+    syncCountsAndHistory();
+    scheduleRender();
+  }, [cloneGridsSnapshot, applyGridsState, recordOp, syncCountsAndHistory, scheduleRender]);
 
   const handleUpdateGrid = useCallback(
     (uid: number, patch: Partial<MapGridMeta>) => {
@@ -787,48 +862,29 @@ export default function App() {
 
   const handleDeleteGrid = useCallback(
     (uid: number) => {
-      flushActiveGridToList();
-      const prevOffX = gridsListRef.current.find((g) => g.uid === activeGridUidRef.current)?.offsetX ?? 0;
-      const prevOffY = gridsListRef.current.find((g) => g.uid === activeGridUidRef.current)?.offsetY ?? 0;
-      gridsListRef.current = gridsListRef.current.filter((g) => g.uid !== uid);
-      if (gridsListRef.current.length === 0) {
-        camRef.current.x += prevOffX;
-        camRef.current.y += prevOffY;
-        hoverRef.current.worldX += prevOffX;
-        hoverRef.current.worldY += prevOffY;
-        hoverRef.current.tileX = Math.floor(hoverRef.current.worldX + 0.5);
-        hoverRef.current.tileY = Math.floor(hoverRef.current.worldY + 0.5);
-        activeGridUidRef.current = 0;
-        setActiveGridUid(0);
-        tilesRef.current = new Map();
-        decalsRef.current = [];
-        entitiesRef.current = [];
-        entityByTileRef.current.clear();
-        setCounts({ tiles: 0, decals: 0, entities: 0 });
-      } else if (activeGridUidRef.current === uid) {
-        const next = gridsListRef.current[0];
-        const dx = prevOffX - next.offsetX;
-        const dy = prevOffY - next.offsetY;
-        camRef.current.x += dx;
-        camRef.current.y += dy;
-        hoverRef.current.worldX += dx;
-        hoverRef.current.worldY += dy;
-        hoverRef.current.tileX = Math.floor(hoverRef.current.worldX + 0.5);
-        hoverRef.current.tileY = Math.floor(hoverRef.current.worldY + 0.5);
-        activeGridUidRef.current = next.uid;
-        setActiveGridUid(next.uid);
-        tilesRef.current = next.tiles;
-        decalsRef.current = next.decals;
-        entitiesRef.current = next.entities;
-        rebuildEntitySpatialIndex();
-        setCounts({ tiles: next.tiles.size, decals: next.decals.length, entities: next.entities.length });
-      }
-      refreshGridsSummary();
-      worldVersionRef.current += 1;
-      scheduleSaveMap();
+      if (!gridsListRef.current.some((g) => g.uid === uid)) return;
+      const prevSnapshot = cloneGridsSnapshot();
+      const prevActiveUid = activeGridUidRef.current;
+      const remaining = gridsListRef.current.filter((g) => g.uid !== uid);
+      const nextActiveUid =
+        remaining.length === 0
+          ? 0
+          : prevActiveUid === uid
+            ? remaining[0].uid
+            : prevActiveUid;
+      applyGridsState(remaining, nextActiveUid);
+      recordOp({
+        kind: 'grid-snapshot',
+        prevGrids: prevSnapshot,
+        prevActiveUid,
+        nextGrids: cloneGridsSnapshot(),
+        nextActiveUid,
+      });
+      setSelectionRect(null);
+      syncCountsAndHistory();
       scheduleRender();
     },
-    [flushActiveGridToList, rebuildEntitySpatialIndex, refreshGridsSummary, scheduleSaveMap, scheduleRender]
+    [cloneGridsSnapshot, applyGridsState, recordOp, syncCountsAndHistory, scheduleRender]
   );
 
   const ensureVvCatalog = useCallback(() => {
@@ -1065,32 +1121,6 @@ export default function App() {
     selectionRectRef.current = selectionRect;
     scheduleRender();
   }, [activeTool, selectedEntity, selectedTile, selectedDecal, decalColor, decalUseColor, decalAngle, decalSnap, pipeColor, pipeLayer, rotation, tileBrushSize, showGrid, showSubfloor, selectionRect, clipboard, layers, mirrorMode, mirrorAxisX, mirrorAxisY, autoDecalMode, autoDecalPresetId, autoDecalColor, autoDecalBoundary, autoDecalWearStyle, autoDecalWearDensity, autoDecalWearSeed, scheduleRender]);
-
-  // Smooth WASD / Arrow panning loop
-  useEffect(() => {
-    let animId = 0;
-    let lastTime = performance.now();
-    const tick = (now: number) => {
-      const dt = Math.min(0.05, (now - lastTime) / 1000);
-      lastTime = now;
-      const keys = keysDownRef.current;
-      let vx = 0;
-      let vy = 0;
-      if (keys.has('KeyA') || keys.has('ArrowLeft')) vx -= 1;
-      if (keys.has('KeyD') || keys.has('ArrowRight')) vx += 1;
-      if (keys.has('KeyW') || keys.has('ArrowUp')) vy += 1;
-      if (keys.has('KeyS') || keys.has('ArrowDown')) vy -= 1;
-      if (vx !== 0 || vy !== 0) {
-        const speed = 14 / Math.max(0.4, camRef.current.zoom);
-        camRef.current.x += vx * speed * dt;
-        camRef.current.y += vy * speed * dt;
-        scheduleRender();
-      }
-      animId = requestAnimationFrame(tick);
-    };
-    animId = requestAnimationFrame(tick);
-    return () => cancelAnimationFrame(animId);
-  }, [scheduleRender]);
 
   useEffect(() => {
     const onResize = () => scheduleRender();
@@ -1357,8 +1387,12 @@ export default function App() {
               uid: ent.uid,
               prevProtoId: ent.protoId,
               prevRot: ent.rotation,
+              prevRawRotRad: ent.rawRotRad,
+              prevColor: ent.color,
               nextProtoId: shape.protoId,
               nextRot: shape.rotation,
+              nextRawRotRad: undefined,
+              nextColor: ent.color,
             });
             ent.protoId = shape.protoId;
             ent.rotation = shape.rotation;
@@ -1404,6 +1438,7 @@ export default function App() {
 
   const placeEntityAt = useCallback(
     (px: number, py: number, proto: EntityProto, isDrag = false) => {
+      ensureActiveGridForNonTile();
       const s = stateRef.current;
 
       // Apply selected pipe layer variant (Alt1 / Alt2) automatically if available
@@ -1430,7 +1465,7 @@ export default function App() {
         const existingAtTile = [...(entityByTileRef.current.get(k) ?? [])];
         const effRot = targetProto.noRot ? 0 : mirrorCardinalRotation(s.rotation, cp.flip);
 
-        // Prevent stacking duplicate entity on exact same spot (or update pipe color if clicked)
+        // Prevent stacking duplicate entity on exact same spot (or update pipe color / rotation if clicked)
         const sameSpot = existingAtTile.find(
           (e) =>
             e.protoId === targetProto.id &&
@@ -1439,9 +1474,24 @@ export default function App() {
         );
         if (sameSpot) {
           if (!isDrag && (sameSpot.rotation !== effRot || (effColor && sameSpot.color !== effColor))) {
+            const prevRot = sameSpot.rotation;
+            const prevRawRotRad = sameSpot.rawRotRad;
+            const prevColor = sameSpot.color;
             sameSpot.rotation = effRot;
             sameSpot.rawRotRad = undefined;
             if (effColor) sameSpot.color = effColor;
+            recordOp({
+              kind: 'entity-update',
+              uid: sameSpot.uid,
+              prevProtoId: sameSpot.protoId,
+              prevRot,
+              prevRawRotRad,
+              prevColor,
+              nextProtoId: sameSpot.protoId,
+              nextRot: sameSpot.rotation,
+              nextRawRotRad: undefined,
+              nextColor: sameSpot.color,
+            });
             anyChanged = true;
           }
           continue;
@@ -1495,11 +1545,12 @@ export default function App() {
         scheduleRender();
       }
     },
-    [indexEntityIntoTile, unindexEntityFromTile, recordOp, autoShapeBasicPipesAround, syncCountsAndHistory, scheduleRender]
+    [ensureActiveGridForNonTile, indexEntityIntoTile, unindexEntityFromTile, recordOp, autoShapeBasicPipesAround, syncCountsAndHistory, scheduleRender]
   );
 
   const placeDecalAt = useCallback(
     (wx: number, wy: number, proto: DecalProto) => {
+      ensureActiveGridForNonTile();
       const s = stateRef.current;
       const dx = s.decalSnap ? Math.floor(wx + 0.5) : Math.round(wx * 32) / 32;
       const dy = s.decalSnap ? Math.floor(wy + 0.5) : Math.round(wy * 32) / 32;
@@ -1540,7 +1591,7 @@ export default function App() {
         scheduleRender();
       }
     },
-    [recordOp, syncCountsAndHistory, scheduleRender]
+    [ensureActiveGridForNonTile, recordOp, syncCountsAndHistory, scheduleRender]
   );
 
   const removeTopDecalAt = useCallback(
@@ -1565,7 +1616,7 @@ export default function App() {
       }
       return false;
     },
-    [recordOp, syncCountsAndHistory, scheduleRender]
+    [ensureActiveGridForNonTile, recordOp, syncCountsAndHistory, scheduleRender]
   );
 
   const pickAt = useCallback(
@@ -1665,51 +1716,78 @@ export default function App() {
 
   const deleteSelectionContents = useCallback(() => {
     const sel = selectionRectRef.current;
-    if (!sel) return;
+    if (!sel || gridsListRef.current.length === 0) return;
+    flushActiveGridToList();
+    const active = gridsListRef.current.find((g) => g.uid === activeGridUidRef.current);
+    if (!active) return;
+
     const minX = Math.min(sel.x0, sel.x1);
     const maxX = Math.max(sel.x0, sel.x1);
     const minY = Math.min(sel.y0, sel.y1);
     const maxY = Math.max(sel.y0, sel.y1);
-    const ops: HistoryEntry[] = [];
 
+    const prevSnapshot = cloneGridsSnapshot();
+    const prevActiveUid = activeGridUidRef.current;
+
+    let removedAnyDecalOrEntity = false;
+    const keepDecals = active.decals.filter((d) => {
+      const inside = d.x >= minX - 0.5 && d.x <= maxX + 0.5 && d.y >= minY - 0.5 && d.y <= maxY + 0.5;
+      if (inside) removedAnyDecalOrEntity = true;
+      return !inside;
+    });
+    const keepEnts = active.entities.filter((e) => {
+      const inside = e.x >= minX - 0.5 && e.x <= maxX + 0.5 && e.y >= minY - 0.5 && e.y <= maxY + 0.5;
+      if (inside) removedAnyDecalOrEntity = true;
+      return !inside;
+    });
+
+    const baseWX = gridBaseX(active);
+    const baseWY = gridBaseY(active);
+    const tileErasures: Array<{ wx: number; wy: number; tile: null }> = [];
     for (let y = minY; y <= maxY; y++) {
       for (let x = minX; x <= maxX; x++) {
-        const k = tileKey(x, y);
-        const prev = tilesRef.current.get(k);
-        if (prev) {
-          tilesRef.current.delete(k);
-          ops.push({ kind: 'tile', key: k, prev, next: undefined });
+        if (active.tiles.has(tileKey(x, y))) {
+          tileErasures.push({ wx: baseWX + x, wy: baseWY + y, tile: null });
         }
       }
     }
-    const keepDecals: PlacedDecal[] = [];
-    for (const d of decalsRef.current) {
-      if (d.x >= minX - 0.5 && d.x <= maxX + 0.5 && d.y >= minY - 0.5 && d.y <= maxY + 0.5) {
-        ops.push({ kind: 'decal-remove', dec: d });
-      } else {
-        keepDecals.push(d);
-      }
-    }
-    decalsRef.current = keepDecals;
 
-    const keepEnts: PlacedEntity[] = [];
-    for (const e of entitiesRef.current) {
-      if (e.x >= minX - 0.5 && e.x <= maxX + 0.5 && e.y >= minY - 0.5 && e.y <= maxY + 0.5) {
-        unindexEntityFromTile(e);
-        ops.push({ kind: 'entity-remove', ent: e });
-      } else {
-        keepEnts.push(e);
-      }
-    }
-    entitiesRef.current = keepEnts;
+    if (!removedAnyDecalOrEntity && tileErasures.length === 0) return;
 
-    if (ops.length > 0) {
-      pushHistoryEntry(undoStackRef.current, ops.length === 1 ? ops[0] : { kind: 'batch', ops });
-      redoStackRef.current = [];
-      syncCountsAndHistory();
-      scheduleRender();
+    const updatedActive: SerializedGridData = {
+      ...active,
+      decals: keepDecals,
+      entities: keepEnts,
+    };
+    let nextGrids = gridsListRef.current.map((g) => (g.uid === active.uid ? updatedActive : g));
+    let nextActiveUid = prevActiveUid;
+
+    if (tileErasures.length > 0) {
+      const res = applyWorldTileBatch(
+        nextGrids,
+        nextActiveUid,
+        tileErasures,
+        stateRef.current.tileProtoMap,
+        { autoMergeOnBridge: autoMergeOnBridgeRef.current }
+      );
+      nextGrids = res.grids;
+      nextActiveUid = res.activeGridUid;
+    } else if (updatedActive.tiles.size === 0 && keepDecals.length === 0 && keepEnts.length === 0) {
+      nextGrids = nextGrids.filter((g) => g.uid !== updatedActive.uid);
+      nextActiveUid = nextGrids[0]?.uid ?? 0;
     }
-  }, [unindexEntityFromTile, syncCountsAndHistory, scheduleRender, undoStackRef, redoStackRef]);
+
+    applyGridsState(nextGrids, nextActiveUid);
+    recordOp({
+      kind: 'grid-snapshot',
+      prevGrids: prevSnapshot,
+      prevActiveUid,
+      nextGrids: cloneGridsSnapshot(),
+      nextActiveUid,
+    });
+    syncCountsAndHistory();
+    scheduleRender();
+  }, [flushActiveGridToList, cloneGridsSnapshot, applyGridsState, recordOp, syncCountsAndHistory, scheduleRender]);
 
   const cutSelectionToClipboard = useCallback(() => {
     const data = copySelectionToClipboard();
@@ -1751,12 +1829,7 @@ export default function App() {
         x: d.dx,
         y: d.dy,
       }));
-      const pastedEntities: PlacedEntity[] = cb.entities.map((e) => ({
-        uid: nextEntUid++,
-        ...e.ent,
-        x: e.dx,
-        y: e.dy,
-      }));
+      const pastedEntities: PlacedEntity[] = instantiateClipboardEntities(cb.entities, () => nextEntUid++);
       nextUidRef.current = nextEntUid;
       nextDecalUidRef.current = nextDecUid;
 
@@ -1804,7 +1877,24 @@ export default function App() {
       let nextGrids: SerializedGridData[];
       let nextActiveUid: number;
 
-      if (pastedTiles.size > 0 && !touching) {
+      if (!pastedTiles.size && !startActive) {
+        // Pasting pure entities/decals onto an empty 0-grid map -> spawn starter grid at paste position!
+        const newUid = allocGid();
+        const newGrid: SerializedGridData = {
+          uid: newUid,
+          name: `grid-${newUid}`,
+          offsetX: pasteWorldX,
+          offsetY: pasteWorldY,
+          isShuttle: false,
+          hasAtmos: true,
+          visible: true,
+          tiles: pastedTiles,
+          decals: pastedDecals,
+          entities: pastedEntities,
+        };
+        nextGrids = [...gridsListRef.current, newGrid];
+        nextActiveUid = newUid;
+      } else if (pastedTiles.size > 0 && !touching) {
         // Spawn as a brand-new separate grid at the pasted world coordinates!
         const newUid = allocGid();
         const newGrid: SerializedGridData = {
@@ -1954,6 +2044,7 @@ export default function App() {
         }
         const prevProtoId = best.protoId;
         const prevRot = best.rotation;
+        const prevRawRotRad = best.rawRotRad;
         const prevColor = best.color;
         if (mask.rotation) {
           best.rotation = cc.rotation;
@@ -1970,9 +2061,11 @@ export default function App() {
           uid: best.uid,
           prevProtoId,
           prevRot,
+          prevRawRotRad,
           prevColor,
           nextProtoId: best.protoId,
           nextRot: best.rotation,
+          nextRawRotRad: best.rawRotRad,
           nextColor: best.color,
         });
         syncCountsAndHistory();
@@ -1995,7 +2088,7 @@ export default function App() {
         scheduleRender();
       }
     },
-    [recordOp, syncCountsAndHistory, scheduleRender]
+    [ensureActiveGridForNonTile, recordOp, syncCountsAndHistory, scheduleRender]
   );
 
   // Selection counts memo for F9 Буфер tab
@@ -2517,6 +2610,7 @@ export default function App() {
         }
         placeTilesBatch(batch);
       } else if (s.activeTool === 'decal-noise' && s.decalNoiseItems.length > 0) {
+        ensureActiveGridForNonTile();
         for (let y = minY; y <= maxY; y++) {
           for (let x = minX; x <= maxX; x++) {
             const dens = coordHashRng(s.decalNoiseSeed, x, y, 11) * 100;
@@ -2556,7 +2650,7 @@ export default function App() {
     ps.painting = false;
     ps.erasing = false;
     commitStroke();
-  }, [commitStroke, placeTilesBatch, placeEntityAt, placeDecalAt, recordOp, syncCountsAndHistory, scheduleRender]);
+  }, [commitStroke, ensureActiveGridForNonTile, placeTilesBatch, placeEntityAt, placeDecalAt, recordOp, syncCountsAndHistory, scheduleRender]);
 
   useEffect(() => {
     const canvas = canvasRef.current;
@@ -2601,157 +2695,49 @@ export default function App() {
     setF9Z(nextZRef.current++);
   }, []);
 
-  // Global keyboard shortcuts (F5 = Entity menu, F6 = Tile menu, F8 = Decal menu, R/Q = Rotate, G = Grid, T = Subfloor, E = Pick, Ctrl+Z/Y)
-  useEffect(() => {
-    const onKeyDown = (e: KeyboardEvent) => {
-      const target = e.target as HTMLElement | null;
-      const isTyping =
-        target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.tagName === 'SELECT');
-
-      if (e.code === 'F5') {
-        e.preventDefault();
-        setShowF5((v) => {
-          const next = !v;
-          if (next) setF5Z(nextZRef.current++);
-          return next;
-        });
-        return;
-      }
-      if (e.code === 'F6') {
-        e.preventDefault();
-        setShowF6((v) => {
-          const next = !v;
-          if (next) setF6Z(nextZRef.current++);
-          return next;
-        });
-        return;
-      }
-      if (e.code === 'F8') {
-        e.preventDefault();
-        setShowF8((v) => {
-          const next = !v;
-          if (next) setF8Z(nextZRef.current++);
-          return next;
-        });
-        return;
-      }
-      if (e.code === 'F9') {
-        e.preventDefault();
-        setShowF9((v) => {
-          const next = !v;
-          if (next) setF9Z(nextZRef.current++);
-          return next;
-        });
-        return;
-      }
-
-      if (isTyping) return;
-
-      if (e.code === 'Space') {
-        spaceDownRef.current = true;
-      }
-      keysDownRef.current.add(e.code);
-
-      if ((e.ctrlKey || e.metaKey) && e.code === 'KeyZ') {
-        e.preventDefault();
-        if (e.shiftKey) handleRedo();
-        else handleUndo();
-        return;
-      }
-      if ((e.ctrlKey || e.metaKey) && e.code === 'KeyY') {
-        e.preventDefault();
-        handleRedo();
-        return;
-      }
-      if ((e.ctrlKey || e.metaKey) && e.code === 'KeyC' && selectionRectRef.current) {
-        e.preventDefault();
-        copySelectionToClipboard();
-        return;
-      }
-      if ((e.ctrlKey || e.metaKey) && e.code === 'KeyX' && selectionRectRef.current) {
-        e.preventDefault();
-        cutSelectionToClipboard();
-        return;
-      }
-      if ((e.ctrlKey || e.metaKey) && e.code === 'KeyV' && stateRef.current.clipboard) {
-        e.preventDefault();
-        setActiveTool('paste');
-        return;
-      }
-      if (e.code === 'Delete' && selectionRectRef.current) {
-        e.preventDefault();
-        deleteSelectionContents();
-        return;
-      }
-      if (e.code === 'KeyR') {
-        e.preventDefault();
-        if (stateRef.current.activeTool === 'paste') rotateClipboard();
-        else if (stateRef.current.activeTool === 'decal') setDecalAngle((a) => (a + 90) % 360);
-        else setRotation((r) => (r + 1) % 4);
-      } else if (e.code === 'KeyQ') {
-        e.preventDefault();
-        if (stateRef.current.activeTool === 'decal') setDecalAngle((a) => (a + 270) % 360);
-        else setRotation((r) => (r + 3) % 4);
-      } else if (e.code === 'KeyG') {
-        setShowGrid((g) => !g);
-      } else if (e.code === 'KeyT') {
-        setShowSubfloor((s) => !s);
-      } else if (e.code === 'KeyL') {
-        setLayers((prev) => ({ ...prev, lightingEnabled: !prev.lightingEnabled }));
-      } else if (e.code === 'KeyE') {
-        setActiveTool((prev) => (prev === 'pick' ? (selectedEntity ? 'entity' : selectedTile ? 'tile' : 'none') : 'pick'));
-      } else if (e.code === 'KeyM' && !e.ctrlKey && !e.metaKey) {
-        setActiveTool((prev) => (prev === 'ruler' ? 'none' : 'ruler'));
-      } else if (e.code === 'KeyX' && e.shiftKey && !e.ctrlKey && !e.metaKey) {
-        setMirrorAxisX(snapMirrorAxis(hoverRef.current.worldX));
-        setMirrorMode((prev) => (prev === 'off' ? 'x' : prev));
-        scheduleRender();
-      } else if (e.code === 'KeyY' && e.shiftKey && !e.ctrlKey && !e.metaKey) {
-        setMirrorAxisY(snapMirrorAxis(hoverRef.current.worldY));
-        setMirrorMode((prev) => (prev === 'off' ? 'y' : prev));
-        scheduleRender();
-      } else if (e.code === 'Tab' && stateRef.current.activeTool === 'ruler') {
-        e.preventDefault();
-        setRulerSnap((prev) => (prev === 'centers' ? 'corners' : prev === 'corners' ? 'free' : 'centers'));
-      } else if (e.code === 'KeyU' && !e.ctrlKey && !e.metaKey) {
-        setActiveTool((prev) => (prev === 'access' ? 'none' : 'access'));
-      } else if (e.code === 'KeyV' && !e.ctrlKey && !e.metaKey) {
-        if (e.shiftKey && hoveredEntityUidRef.current !== null) {
-          openVvWindow({ kind: 'entity', uid: hoveredEntityUidRef.current });
-        } else {
-          setActiveTool((prev) => (prev === 'vv' ? 'none' : 'vv'));
-        }
-      } else if (e.code === 'KeyJ') {
-        setActiveTool((prev) => {
-          const next = prev === 'device-link' ? 'none' : 'device-link';
-          if (next !== 'device-link') {
-            setLinkSourceUid(null);
-            linkSourceUidRef.current = null;
-          }
-          return next;
-        });
-      } else if (e.code === 'Escape') {
-        setActiveTool('none');
-        setLinkSourceUid(null);
-        linkSourceUidRef.current = null;
-        rulerRef.current = null;
-        rulerDraggingRef.current = false;
-        scheduleRender();
-      }
-    };
-
-    const onKeyUp = (e: KeyboardEvent) => {
-      if (e.code === 'Space') spaceDownRef.current = false;
-      keysDownRef.current.delete(e.code);
-    };
-
-    window.addEventListener('keydown', onKeyDown);
-    window.addEventListener('keyup', onKeyUp);
-    return () => {
-      window.removeEventListener('keydown', onKeyDown);
-      window.removeEventListener('keyup', onKeyUp);
-    };
-  }, [handleUndo, handleRedo, selectedEntity, selectedTile]);
+  useEditorShortcuts({
+    camRef,
+    hoverRef,
+    hoveredEntityUidRef,
+    selectionRectRef,
+    linkSourceUidRef,
+    rulerRef,
+    rulerDraggingRef,
+    spaceDownRef,
+    keysDownRef,
+    nextZRef,
+    activeToolRef,
+    clipboardRef,
+    selectedEntity,
+    selectedTile,
+    setShowF5,
+    setShowF6,
+    setShowF8,
+    setShowF9,
+    setF5Z,
+    setF6Z,
+    setF8Z,
+    setF9Z,
+    setActiveTool,
+    setRotation,
+    setDecalAngle,
+    setShowGrid,
+    setShowSubfloor,
+    setLayers,
+    setMirrorAxisX,
+    setMirrorAxisY,
+    setMirrorMode,
+    setRulerSnap,
+    setLinkSourceUid,
+    handleUndo,
+    handleRedo,
+    copySelectionToClipboard,
+    cutSelectionToClipboard,
+    deleteSelectionContents,
+    rotateClipboard,
+    openVvWindow,
+    scheduleRender,
+  });
 
   return (
     <div className="relative w-full h-full overflow-hidden bg-[#030306]">
@@ -3167,17 +3153,43 @@ export default function App() {
         if (!srcEnt || !snkEnt || !srcProto || !snkProto) return null;
         const srcPortMap = new Map((index.sourcePorts ?? []).map((p) => [p.id, p]));
         const snkPortMap = new Map((index.sinkPorts ?? []).map((p) => [p.id, p]));
+        const cloneEntForHistory = (e: PlacedEntity): PlacedEntity => ({
+          ...e,
+          rawComponents: e.rawComponents ? JSON.parse(JSON.stringify(e.rawComponents)) : undefined,
+          missingComponents: e.missingComponents ? [...e.missingComponents] : undefined,
+        });
         const commitEntitiesUpdate = (nextSrc: PlacedEntity, nextSnk?: PlacedEntity) => {
+          const ops: HistoryEntry[] = [];
           const sIdx = entitiesRef.current.findIndex((e) => e.uid === nextSrc.uid);
-          if (sIdx >= 0) entitiesRef.current[sIdx] = nextSrc;
+          if (sIdx >= 0) {
+            const prevSrc = entitiesRef.current[sIdx];
+            entitiesRef.current[sIdx] = nextSrc;
+            ops.push({
+              kind: 'entity-replace',
+              uid: nextSrc.uid,
+              prev: cloneEntForHistory(prevSrc),
+              next: cloneEntForHistory(nextSrc),
+            });
+          }
           if (nextSnk) {
             const kIdx = entitiesRef.current.findIndex((e) => e.uid === nextSnk.uid);
-            if (kIdx >= 0) entitiesRef.current[kIdx] = nextSnk;
+            if (kIdx >= 0) {
+              const prevSnk = entitiesRef.current[kIdx];
+              entitiesRef.current[kIdx] = nextSnk;
+              ops.push({
+                kind: 'entity-replace',
+                uid: nextSnk.uid,
+                prev: cloneEntForHistory(prevSnk),
+                next: cloneEntForHistory(nextSnk),
+              });
+            }
+          }
+          if (ops.length > 0) {
+            recordOp(ops.length === 1 ? ops[0] : { kind: 'batch', ops });
           }
           rebuildEntitySpatialIndex();
-          worldVersionRef.current += 1;
           setLinkRev((v) => v + 1);
-          scheduleSaveMap();
+          syncCountsAndHistory();
           scheduleRender();
         };
         return (
@@ -3334,79 +3346,23 @@ export default function App() {
       })()}
 
       {/* Active Tool Status Chip (bottom-center/right, out of F5's way) */}
-      <div className="fixed bottom-3 right-3 z-30 flex items-center gap-2 px-3 py-1.5 rounded-[3px] bg-[#1b1c22]/90 border border-[#383c54] backdrop-blur-md text-[11px] text-[#cfd4e8] max-w-[90vw]">
-        {activeTool === 'entity' && selectedEntity ? (
-          <>
-            <EntityIcon proto={selectedEntity} size={22} />
-            <span className="font-medium text-[#fff5ee] truncate max-w-[200px]">{selectedEntity.name}</span>
-            <span className="text-[#8d93b0] hidden sm:inline">· {t.rotLabels[rotation]}</span>
-          </>
-        ) : activeTool === 'decal' && selectedDecal ? (
-          <>
-            <DecalIcon
-              decal={selectedDecal}
-              color={decalUseColor || selectedDecal.defaultCustomColor ? decalColor : '#FFFFFF'}
-              size={22}
-            />
-            <span className="font-medium font-mono-ss14 text-[#fff5ee] truncate max-w-[200px]">{selectedDecal.id}</span>
-            <span className="text-[#8d93b0] font-mono-ss14">{decalAngle}° · Z:{decalZIndex}</span>
-          </>
-        ) : activeTool === 'tile' && selectedTile ? (
-          <>
-            <TileIcon tile={selectedTile} size={22} />
-            <span className="font-medium text-[#fff5ee] truncate max-w-[200px]">{selectedTile.name}</span>
-            <span className="text-[#8d93b0] font-mono-ss14">{tileBrushSize}×{tileBrushSize}</span>
-          </>
-        ) : activeTool === 'erase-decal' ? (
-          <span className="text-[#ff9c9c] font-medium">{t.statusEraseDecal}</span>
-        ) : activeTool === 'erase-entity' ? (
-          <span className="text-[#ff9c9c] font-medium">{t.statusEraseEntity}</span>
-        ) : activeTool === 'erase-tile' ? (
-          <span className="text-[#ff9c9c] font-medium">{t.statusEraseTile}</span>
-        ) : activeTool === 'pick' ? (
-          <span className="text-[#91e8a1] font-medium">{t.statusPick}</span>
-        ) : activeTool === 'shape' ? (
-          <span className="text-[#a8c8ff] font-medium">{t.statusShape}</span>
-        ) : activeTool === 'flood-fill' ? (
-          <span className="text-[#ffd966] font-medium">{t.statusFlood}</span>
-        ) : activeTool === 'tile-noise' ? (
-          <span className="text-[#ffd966] font-medium">{t.statusTileNoise}</span>
-        ) : activeTool === 'decal-noise' ? (
-          <span className="text-[#8dd4ff] font-medium">{t.statusDecalNoise}</span>
-        ) : activeTool === 'auto-decal-brush' ? (
-          <span className="text-[#8df0b4] font-medium">{t.statusAutoDecalBrush}</span>
-        ) : activeTool === 'auto-decal-trim' ? (
-          <span className="text-[#ffd966] font-medium">{t.statusAutoDecalTrim}</span>
-        ) : activeTool === 'auto-decal-wear' ? (
-          <span className="text-[#ffaa70] font-medium">{t.statusAutoDecalWear}</span>
-        ) : activeTool === 'select' ? (
-          <span className="text-[#ffd966] font-medium">{t.statusSelect}</span>
-        ) : activeTool === 'paste' && clipboard ? (
-          <span className="text-[#91e8a1] font-medium">{t.statusPaste(clipboard.width, clipboard.height)}</span>
-        ) : activeTool === 'comp-copy' ? (
-          <span className="text-[#8dd4ff] font-medium">{t.statusCompCopy}</span>
-        ) : activeTool === 'comp-apply' ? (
-          <span className="text-[#91e8a1] font-medium">{t.statusCompApply}</span>
-        ) : activeTool === 'access' ? (
-          <span className="text-[#f5c26b] font-medium">{t.statusAccessPick}</span>
-        ) : activeTool === 'vv' ? (
-          <span className="text-[#ffd966] font-medium">{t.statusVvPick}</span>
-        ) : activeTool === 'device-link' ? (
-          <span className="text-[#52e6ff] font-medium">
-            {linkSourceUid !== null
-              ? (() => {
-                  const ent = entitiesRef.current.find((e) => e.uid === linkSourceUid);
-                  const proto = ent ? entityProtoMap.get(ent.protoId) : undefined;
-                  return t.statusLinkPickSink(proto?.name ?? `#${linkSourceUid}`);
-                })()
-              : t.statusLinkPickSource}
-          </span>
-        ) : (
-          <span className="text-[#9fa4b8]">
-            {t.statusIdle}
-          </span>
-        )}
-      </div>
+      <ToolStatusChip
+        t={t}
+        activeTool={activeTool}
+        selectedEntity={selectedEntity}
+        selectedDecal={selectedDecal}
+        selectedTile={selectedTile}
+        rotation={rotation}
+        decalUseColor={decalUseColor}
+        decalColor={decalColor}
+        decalAngle={decalAngle}
+        decalZIndex={decalZIndex}
+        tileBrushSize={tileBrushSize}
+        clipboard={clipboard}
+        linkSourceUid={linkSourceUid}
+        entities={entitiesRef.current}
+        entityProtoMap={entityProtoMap}
+      />
     </div>
   );
 }

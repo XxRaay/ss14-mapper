@@ -216,6 +216,9 @@ export class SS14ParallaxRenderer {
         continue;
       }
 
+      // Distant space parallax layers use a fixed base pixel scale (independent of camera zoom),
+      // matching SS14's ParallaxControl so zooming never jumps or scrambles starfield layers.
+      const BASE_PARALLAX_TILE_PX = 32;
       const parallaxSpeed = Math.max(0, 1 - layer.slowness);
       const drawW = baseW * layer.scale[0] * (layer.kind === 'image' ? 1.5 : 1);
       const drawH = baseH * layer.scale[1] * (layer.kind === 'image' ? 1.5 : 1);
@@ -231,12 +234,12 @@ export class SS14ParallaxRenderer {
         const homeY = layer.worldHomePosition?.[1] ?? 0;
         const ctrlX = layer.controlHomePosition?.[0] ?? 0;
         const ctrlY = layer.controlHomePosition?.[1] ?? 0;
-        const px = viewW / 2 + ctrlX * 0.6 - (camX - homeX) * tilePx * parallaxSpeed * 12 - drawW / 2;
-        const py = viewH / 2 - ctrlY * 0.35 + (camY - homeY) * tilePx * parallaxSpeed * 12 - drawH / 2;
+        const px = viewW / 2 + ctrlX * 0.6 - (camX - homeX) * BASE_PARALLAX_TILE_PX * parallaxSpeed * 12 - drawW / 2;
+        const py = viewH / 2 - ctrlY * 0.35 + (camY - homeY) * BASE_PARALLAX_TILE_PX * parallaxSpeed * 12 - drawH / 2;
         ctx.drawImage(img as CanvasImageSource, Math.floor(px), Math.floor(py), drawW, drawH);
       } else {
-        const offsetX = ((-camX * tilePx * parallaxSpeed * 12) % drawW + drawW) % drawW;
-        const offsetY = ((camY * tilePx * parallaxSpeed * 12) % drawH + drawH) % drawH;
+        const offsetX = ((-camX * BASE_PARALLAX_TILE_PX * parallaxSpeed * 12) % drawW + drawW) % drawW;
+        const offsetY = ((camY * BASE_PARALLAX_TILE_PX * parallaxSpeed * 12) % drawH + drawH) % drawH;
         for (let x = offsetX - drawW; x < viewW; x += drawW) {
           for (let y = offsetY - drawH; y < viewH; y += drawH) {
             ctx.drawImage(img as CanvasImageSource, Math.floor(x), Math.floor(y), drawW, drawH);

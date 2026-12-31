@@ -106,7 +106,11 @@ export function mergeGrids(
   const r = ((rotSteps % 4) + 4) % 4;
   const tiles = new Map<string, PlacedTile>(gridA.tiles);
   const decals: PlacedDecal[] = gridA.decals.map((d) => ({ ...d }));
-  const entities: PlacedEntity[] = gridA.entities.map((e) => ({ ...e }));
+  const entities: PlacedEntity[] = gridA.entities.map((e) => ({
+    ...e,
+    rawComponents: e.rawComponents ? JSON.parse(JSON.stringify(e.rawComponents)) : undefined,
+    missingComponents: e.missingComponents ? [...e.missingComponents] : undefined,
+  }));
   const childEntities = [
     ...(gridA.childEntities ?? []),
     ...(gridB.childEntities ?? []),
@@ -142,18 +146,39 @@ export function mergeGrids(
     });
   }
 
-  // 3. Merge entities
+  // 3. Merge entities (pre-assigning UIDs so DeviceLinkSource.linkedPorts in gridB remap cleanly!)
+  const gridBUidRemap = new Map<number, number>();
+  const mergedFromB: PlacedEntity[] = [];
   for (const e of gridB.entities) {
+    const assignedUid = nextEntUid++;
+    gridBUidRemap.set(e.uid, assignedUid);
     const [rx, ry] = rotatePointCW(e.x, e.y, r);
     const rotated = r !== 0;
-    entities.push({
+    mergedFromB.push({
       ...e,
-      uid: nextEntUid++,
+      uid: assignedUid,
       x: rx + offsetX,
       y: ry + offsetY,
       rotation: (e.rotation + r) % 4,
       rawRotRad: rotated ? undefined : e.rawRotRad,
+      rawComponents: e.rawComponents ? JSON.parse(JSON.stringify(e.rawComponents)) : undefined,
+      missingComponents: e.missingComponents ? [...e.missingComponents] : undefined,
     });
+  }
+  for (const ent of mergedFromB) {
+    if (ent.rawComponents) {
+      for (const comp of ent.rawComponents) {
+        if (comp?.type === 'DeviceLinkSource' && comp.linkedPorts && typeof comp.linkedPorts === 'object' && !Array.isArray(comp.linkedPorts)) {
+          const remappedPorts: Record<string, any> = {};
+          for (const [oldSinkKey, pairs] of Object.entries(comp.linkedPorts)) {
+            const mapped = gridBUidRemap.get(Number(oldSinkKey));
+            remappedPorts[mapped !== undefined ? String(mapped) : oldSinkKey] = pairs;
+          }
+          comp.linkedPorts = remappedPorts;
+        }
+      }
+    }
+    entities.push(ent);
   }
 
   return {
@@ -432,6 +457,28 @@ export function applyWorldTileOp(
       activeGridUid: primary.uid,
       changed: true,
       mergedGridUids: mergedIds.length > 0 ? mergedIds : undefined,
+    };
+  }
+
+  // Case 2.5: Active grid exists with 0 tiles (created via "+ New Grid" or by placing entities/decals first!)
+  const emptyActive = grids.find((g) => g.uid === activeGridUid && g.tiles.size === 0);
+  if (emptyActive) {
+    const hasContent = emptyActive.entities.length > 0 || emptyActive.decals.length > 0;
+    const updated: SerializedGridData = hasContent
+      ? {
+          ...emptyActive,
+          tiles: new Map([[tileKey(wx - gridBaseX(emptyActive), wy - gridBaseY(emptyActive)), { ...nextTile }]]),
+        }
+      : {
+          ...emptyActive,
+          offsetX: wx,
+          offsetY: wy,
+          tiles: new Map([[tileKey(0, 0), { ...nextTile }]]),
+        };
+    return {
+      grids: grids.map((g) => (g.uid === emptyActive.uid ? updated : g)),
+      activeGridUid: emptyActive.uid,
+      changed: true,
     };
   }
 

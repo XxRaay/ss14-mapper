@@ -1,5 +1,6 @@
 import { dump as yamlDump, load as yamlLoad, JSON_SCHEMA } from 'js-yaml';
 import type { PlacedEntity, SerializedGridData } from '../types/ss14.ts';
+import { preprocessSS14MapYaml } from './ss14Yaml.ts';
 
 export type VvValueKind =
   | 'null'
@@ -438,42 +439,75 @@ export function serializeVvComponentsYaml(components: Record<string, any>[]): st
   return yamlDump(components, { noRefs: true, lineWidth: 120 });
 }
 
-export function parseVvComponentsYaml(rawYaml: string): Record<string, any>[] {
-  const trimmed = rawYaml.trim();
-  if (!trimmed) return [];
-  // Strip !type: tags into __ss14Type hints safely for inline YAML editing
-  const lines = trimmed.split(/\r?\n/);
-  const pre: string[] = [];
-  for (let i = 0; i < lines.length; i++) {
-    const line = lines[i];
-    const mEmpty = line.match(/^(\s*)((?:-\s+)?[^:#\n]+:\s*)!type:([\w.+-]+)\s*\{\s*\}\s*$/);
-    if (mEmpty) {
-      const baseIndent = mEmpty[1].length + (mEmpty[2].startsWith('- ') ? 2 : 0);
-      pre.push(`${mEmpty[1]}${mEmpty[2]}`);
-      pre.push(`${' '.repeat(baseIndent + 2)}__ss14Type: '!type:${mEmpty[3]}'`);
-      continue;
-    }
-    const m = line.match(/^(\s*)((?:-\s+)?[^:#\n]+:\s*)!type:([\w.+-]+)\s*$/);
-    if (m) {
-      const nextLine = lines[i + 1] ?? '';
-      const nextIndent = nextLine.match(/^(\s*)/)?.[1].length ?? 0;
-      const baseIndent = m[1].length + (m[2].startsWith('- ') ? 2 : 0);
-      pre.push(`${m[1]}${m[2]}`);
-      if (nextLine.trim() && nextIndent > baseIndent && !nextLine.trimStart().startsWith('- ')) {
-        pre.push(`${' '.repeat(nextIndent)}__ss14Type: '!type:${m[3]}'`);
-      }
-      continue;
-    }
-    pre.push(line.replace(/(^|\s)!type:[\w.+-]+(?=\s|$|\{|\}|\[|\])/gm, '$1'));
+export function serializeVvEntityYaml(
+  components: Record<string, any>[],
+  missingComponents?: string[]
+): string {
+  if (missingComponents && missingComponents.length > 0) {
+    return yamlDump(
+      {
+        components: components ?? [],
+        missingComponents,
+      },
+      { noRefs: true, lineWidth: 120 }
+    );
   }
-  const parsed = yamlLoad(pre.join('\n'), { schema: JSON_SCHEMA });
-  if (!Array.isArray(parsed)) {
+  return serializeVvComponentsYaml(components);
+}
+
+function validateComponentArray(arr: unknown): Record<string, any>[] {
+  if (!Array.isArray(arr)) {
     throw new Error('Expected a YAML list of components (- type: ...)');
   }
-  for (const item of parsed) {
+  for (const item of arr) {
     if (!isPlainObject(item) || typeof item.type !== 'string') {
       throw new Error('Each component entry must be a mapping with a string "type" field');
     }
   }
-  return parsed as Record<string, any>[];
+  return arr as Record<string, any>[];
+}
+
+export function parseVvComponentsYaml(rawYaml: string): Record<string, any>[] {
+  const trimmed = rawYaml.trim();
+  if (!trimmed) return [];
+  const parsed = yamlLoad(preprocessSS14MapYaml(trimmed), { schema: JSON_SCHEMA });
+  return validateComponentArray(parsed);
+}
+
+export function parseVvEntityYaml(
+  rawYaml: string,
+  prevMissingComponents?: string[]
+): { components: Record<string, any>[]; missingComponents: string[] | undefined } {
+  const trimmed = rawYaml.trim();
+  if (!trimmed) {
+    return { components: [], missingComponents: prevMissingComponents };
+  }
+  const parsed = yamlLoad(preprocessSS14MapYaml(trimmed), { schema: JSON_SCHEMA });
+  if (Array.isArray(parsed)) {
+    return {
+      components: validateComponentArray(parsed),
+      missingComponents: prevMissingComponents,
+    };
+  }
+  if (isPlainObject(parsed) && ('components' in parsed || 'missingComponents' in parsed)) {
+    const comps = parsed.components === undefined ? [] : validateComponentArray(parsed.components);
+    let missing: string[] | undefined;
+    if (parsed.missingComponents !== undefined) {
+      if (!Array.isArray(parsed.missingComponents)) {
+        throw new Error('"missingComponents" must be a YAML list of component names');
+      }
+      const cleaned = Array.from(
+        new Set(
+          parsed.missingComponents
+            .filter((m): m is string => typeof m === 'string' && m.trim().length > 0)
+            .map((m) => m.trim())
+        )
+      );
+      missing = cleaned.length > 0 ? cleaned : undefined;
+    } else {
+      missing = prevMissingComponents;
+    }
+    return { components: comps, missingComponents: missing };
+  }
+  throw new Error('Expected a YAML list of components (- type: ...) or { components, missingComponents }');
 }

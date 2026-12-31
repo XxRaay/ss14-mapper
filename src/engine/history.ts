@@ -12,9 +12,11 @@ export type HistoryEntry =
       uid: number;
       prevProtoId: string;
       prevRot: number;
+      prevRawRotRad?: number;
       prevColor?: string;
       nextProtoId: string;
       nextRot: number;
+      nextRawRotRad?: number;
       nextColor?: string;
     }
   | { kind: 'decal-add'; dec: PlacedDecal }
@@ -37,12 +39,17 @@ export function pushHistoryEntry(stack: HistoryEntry[], entry: HistoryEntry, max
 export function cloneGridsForSnapshot(grids: SerializedGridData[]): SerializedGridData[] {
   return grids.map((g) => ({
     ...g,
-    tiles: new Map(g.tiles),
+    tiles: new Map(
+      Array.from(g.tiles.entries()).map(([k, t]) => [k, { ...t }])
+    ),
     decals: g.decals.map((d) => ({ ...d })),
     entities: g.entities.map((e) => ({
       ...e,
       rawComponents: e.rawComponents ? JSON.parse(JSON.stringify(e.rawComponents)) : undefined,
       missingComponents: e.missingComponents ? [...e.missingComponents] : undefined,
     })),
+    extraComponents: g.extraComponents ? JSON.parse(JSON.stringify(g.extraComponents)) : undefined,
+    rawAtmos: g.rawAtmos ? JSON.parse(JSON.stringify(g.rawAtmos)) : undefined,
+    childEntities: g.childEntities ? JSON.parse(JSON.stringify(g.childEntities)) : undefined,
   }));
 }

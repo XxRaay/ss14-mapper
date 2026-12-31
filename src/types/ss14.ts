@@ -270,7 +270,7 @@ export interface ClipboardData {
   height: number;
   tiles: Array<{ dx: number; dy: number; tile: PlacedTile }>;
   decals: Array<{ dx: number; dy: number; dec: Omit<PlacedDecal, 'uid' | 'x' | 'y'> }>;
-  entities: Array<{ dx: number; dy: number; ent: Omit<PlacedEntity, 'uid' | 'x' | 'y'> }>;
+  entities: Array<{ dx: number; dy: number; sourceUid?: number; ent: Omit<PlacedEntity, 'uid' | 'x' | 'y'> }>;
 }
 
 export interface CopiedComponentData {

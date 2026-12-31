@@ -96,9 +96,10 @@ export function useMapHistory({
         if (ent) {
           ent.protoId = direction === 'undo' ? op.prevProtoId : op.nextProtoId;
           ent.rotation = direction === 'undo' ? op.prevRot : op.nextRot;
-          ent.rawRotRad = undefined;
-          if (direction === 'undo' && op.prevColor !== undefined) ent.color = op.prevColor;
-          else if (direction === 'redo' && op.nextColor !== undefined) ent.color = op.nextColor;
+          ent.rawRotRad = direction === 'undo' ? op.prevRawRotRad : op.nextRawRotRad;
+          if ('prevColor' in op || 'nextColor' in op) {
+            ent.color = direction === 'undo' ? op.prevColor : op.nextColor;
+          }
         }
       } else if (op.kind === 'decal-update') {
         const idx = decalsRef.current.findIndex((d) => d.uid === op.uid);

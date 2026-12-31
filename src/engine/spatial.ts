@@ -2,13 +2,27 @@ import type { EntityProto, PlacedDecal, PlacedEntity, PlacedTile } from '../type
 
 export const SPATIAL_CHUNK_SIZE = 16;
 
-// Pack signed 16-bit integer tile coordinates into one numeric key (ZERO string allocation!)
+// 26-bit signed integer packing into a 52-bit exact IEEE-754 safe integer:
+// Supports signed coordinates in [-33_554_432, +33_554_431] with ZERO string allocations or 16-bit wrap collisions!
+const COORD_BIAS = 0x2000000; // 33,554,432 (2^25)
+const COORD_STRIDE = 0x4000000; // 67,108,864 (2^26)
+const MIN_PACKED = -COORD_BIAS;
+const MAX_PACKED = COORD_BIAS - 1;
+
+function clamp26(n: number): number {
+  if (!Number.isFinite(n)) return 0;
+  const t = Math.trunc(n);
+  if (t < MIN_PACKED) return MIN_PACKED;
+  if (t > MAX_PACKED) return MAX_PACKED;
+  return t;
+}
+
 export function packCoord(x: number, y: number): number {
-  return ((x + 32768) << 16) | ((y + 32768) & 0xffff);
+  return (clamp26(x) + COORD_BIAS) * COORD_STRIDE + (clamp26(y) + COORD_BIAS);
 }
 
 export function packChunk(cx: number, cy: number): number {
-  return ((cx + 32768) << 16) | ((cy + 32768) & 0xffff);
+  return (clamp26(cx) + COORD_BIAS) * COORD_STRIDE + (clamp26(cy) + COORD_BIAS);
 }
 
 export function toChunk(v: number): number {

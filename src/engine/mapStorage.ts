@@ -243,14 +243,20 @@ export async function loadSavedMapFromStorage(): Promise<RestoredMapState | null
     const raw = localStorage.getItem(LEGACY_MAP_STORAGE_KEY);
     if (!raw) return null;
     const restored = deserializeSavedMap(JSON.parse(raw));
-    if (restored && db) {
+    if (restored) {
       const migrateDb = await openMapDb();
       if (migrateDb) {
         try {
           await idbPut(
             migrateDb,
             IDB_AUTOSAVE_KEY,
-            serializeSavedMap(restored.activeGridUid, restored.grids, restored.nextUid, restored.nextDecalUid)
+            serializeSavedMap(
+              restored.activeGridUid,
+              restored.grids,
+              restored.nextUid,
+              restored.nextDecalUid,
+              restored.mapExtraComponents
+            )
           );
           localStorage.removeItem(LEGACY_MAP_STORAGE_KEY);
         } catch {

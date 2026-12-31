@@ -1,6 +1,5 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { load as yamlLoad, JSON_SCHEMA } from 'js-yaml';
 import type {
   AccessGroupProto,
   AccessLevelProto,
@@ -9,8 +8,6 @@ import type {
   DevicePortProto,
   EntityProto,
   IconSmoothDef,
-  ParallaxConfigLayer,
-  ParallaxPointLayer,
   ParallaxProto,
   RsiMeta,
   SmoothMode,
@@ -18,627 +15,67 @@ import type {
   SS14IndexPayload,
   TileProto,
 } from '../src/types/ss14.ts';
+import {
+  normalizeColor,
+  normalizeTexPath,
+  parseDrawDepth,
+  parseVec2,
+  safeLoadYaml,
+} from './ss14-yaml.ts';
+import { parseFtlFile, resolveFtlValue, type FtlEntryMap } from './ss14-ftl.ts';
+import {
+  isPathInsideRoot,
+  parseParallaxLayers,
+  type ParsedTomlParallax,
+} from './ss14-parallax.ts';
+import {
+  classifyDecal,
+  classifyEntity,
+  classifyTile,
+  inferPipeColor,
+  inferPipeLayer,
+  parsePipeDirsFromNodeContainer,
+  resolveEntityInheritance,
+  resolveTileInheritance,
+  toParentList,
+  type RawProto,
+} from './ss14-classify.ts';
 
-const DRAW_DEPTH_MAP: Record<string, number> = {
-  LowFloors: -20,
-  ThickPipe: -19,
-  ThickWire: -18,
-  ThinPipeAlt2: -17,
-  ThinPipeAlt1: -16,
-  ThinPipe: -15,
-  ThinWire: -14,
-  BelowFloor: -13,
-  FloorTiles: -12,
-  FloorObjects: -11,
-  Puddles: -10,
-  HighFloorObjects: -5,
-  DeadMobs: -4,
-  SmallMobs: -3,
-  Walls: -2,
-  WallTops: -1,
-  Objects: 0,
-  Default: 0,
-  SmallObjects: 1,
-  WallMountedItems: 2,
-  LargeObjects: 3,
-  Items: 4,
-  BelowMobs: 5,
-  Mobs: 6,
-  OverMobs: 7,
-  Doors: 8,
-  BlastDoors: 9,
-  Overdoors: 10,
-  Gasses: 11,
-  Effects: 12,
-  Overlays: 13,
-};
+const ALLOWED_TEXTURE_EXTS = new Set(['.png', '.webp', '.jpg', '.jpeg', '.gif', '.bmp']);
 
-const NAMED_COLORS: Record<string, string> = {
-  white: '#FFFFFF',
-  black: '#000000',
-  red: '#FF0000',
-  green: '#008000',
-  blue: '#0000FF',
-  yellow: '#FFFF00',
-  cyan: '#00FFFF',
-  magenta: '#FF00FF',
-  orange: '#FFA500',
-  purple: '#800080',
-  gray: '#808080',
-  grey: '#808080',
-  darkgray: '#A9A9A9',
-  darkgrey: '#A9A9A9',
-  lightgray: '#D3D3D3',
-  lightgrey: '#D3D3D3',
-  lime: '#00FF00',
-  gold: '#FFD700',
-  silver: '#C0C0C0',
-  brown: '#A52A2A',
-  pink: '#FFC0CB',
-  teal: '#008080',
-  navy: '#000080',
-  maroon: '#800000',
-  olive: '#808000',
-  aqua: '#00FFFF',
-  crimson: '#DC143C',
-  coral: '#FF7F50',
-  violet: '#EE82EE',
-  indigo: '#4B0082',
-  transparent: 'rgba(0,0,0,0)',
-};
-
-function normalizeColor(raw: unknown): string | undefined {
-  if (typeof raw !== 'string') return undefined;
-  const trimmed = raw.trim();
-  if (!trimmed) return undefined;
-  if (trimmed.startsWith('#')) {
-    if (trimmed.length === 9) {
-      // SS14 uses #RRGGBBAA which CSS supports directly!
-      return trimmed;
-    }
-    return trimmed;
-  }
-  const lower = trimmed.toLowerCase();
-  if (NAMED_COLORS[lower]) return NAMED_COLORS[lower];
-  return trimmed;
-}
-
-function parseVec2(raw: unknown): [number, number] | undefined {
-  if (Array.isArray(raw) && raw.length >= 2) {
-    const x = Number(raw[0]);
-    const y = Number(raw[1]);
-    if (Number.isFinite(x) && Number.isFinite(y)) return [x, y];
-  }
-  if (typeof raw === 'string') {
-    const parts = raw.split(',').map((s) => Number(s.trim()));
-    if (parts.length >= 2 && Number.isFinite(parts[0]) && Number.isFinite(parts[1])) {
-      return [parts[0], parts[1]];
-    }
-  }
-  if (typeof raw === 'number' && Number.isFinite(raw)) {
-    return [raw, raw];
-  }
-  return undefined;
-}
-
-function normalizeTexPath(raw: unknown): string | undefined {
-  if (typeof raw !== 'string') return undefined;
-  let p = raw.trim().replace(/\\/g, '/');
-  if (!p) return undefined;
-  if (p.startsWith('/Textures/')) p = p.slice('/Textures/'.length);
-  else if (p.startsWith('Textures/')) p = p.slice('Textures/'.length);
-  else if (p.startsWith('/')) p = p.slice(1);
-  return p;
-}
-
-function fixFlowSequenceIndentation(text: string): string {
-  const lines = text.split(/\r?\n/);
-  const stack: number[] = [];
-
-  for (let i = 0; i < lines.length; i++) {
-    let line = lines[i];
-    const trimmed = line.trimStart();
-    if (stack.length > 0 && trimmed.length > 0 && !trimmed.startsWith('#')) {
-      const lead = line.length - trimmed.length;
-      const minIndent = stack[stack.length - 1] + 2;
-      if (lead < minIndent) {
-        line = ' '.repeat(minIndent) + trimmed;
-        lines[i] = line;
-      }
-    }
-
-    // Track unclosed [ ... ] flow sequences outside strings and comments
-    let inSingle = false;
-    let inDouble = false;
-    let escaped = false;
-    const keyLead = line.length - line.trimStart().length;
-    for (let j = 0; j < line.length; j++) {
-      const ch = line[j];
-      if (escaped) {
-        escaped = false;
-        continue;
-      }
-      if (inDouble && ch === '\\') {
-        escaped = true;
-        continue;
-      }
-      if (ch === "'" && !inDouble) {
-        inSingle = !inSingle;
-        continue;
-      }
-      if (ch === '"' && !inSingle) {
-        inDouble = !inDouble;
-        continue;
-      }
-      if (inSingle || inDouble) continue;
-      if (ch === '#') break;
-      if (ch === '[') {
-        stack.push(keyLead);
-      } else if (ch === ']' && stack.length > 0) {
-        stack.pop();
-      }
-    }
-  }
-
-  return lines.join('\n');
-}
-
-function preprocessSS14Yaml(text: string): string {
-  // Strip BOM
-  let out = text.charCodeAt(0) === 0xfeff ? text.slice(1) : text;
-  // Preserve newer upstream SS14 / Corvax IconSmooth.states smoothing type tags before stripping !type:
-  out = out.replace(
-    /^(\s*-\s*)!type:((?:Corner|CardinalCorner|Diagonal|Edge|Direction)SpriteSmoothing)\s*(?:#.*)?$/gm,
-    '$1__smoothType: $2'
-  );
-  // Remove SS14 custom YAML tags like !type:PhysShapeAabb, !type:DamageTrigger, including after list `- `, `key: `, and `&anchor `
-  out = out.replace(/(^|\s)!type:[\w.+-]+(?=\s|$|\{|\}|\[|\])/gm, '$1');
-  // Fix multi-line flow sequences like `altMask: [\n  a,\n]` where js-yaml rejects `]` aligned with the key
-  if (out.includes('[\n') || out.includes('[\r\n')) {
-    out = fixFlowSequenceIndentation(out);
-  }
-  return out;
-}
-
-function safeLoadYaml(text: string): unknown[] {
-  const cleaned = preprocessSS14Yaml(text);
-  const parsed = yamlLoad(cleaned, { schema: JSON_SCHEMA });
-  if (Array.isArray(parsed)) return parsed;
-  if (parsed && typeof parsed === 'object') return [parsed];
-  return [];
-}
-
-function walkFiles(dir: string, ext: string, out: string[] = []): string[] {
+function walkFiles(
+  dir: string,
+  ext: string,
+  out: string[] = [],
+  visitedDirs = new Set<string>()
+): string[] {
   if (!fs.existsSync(dir)) return out;
-  const entries = fs.readdirSync(dir, { withFileTypes: true });
+  let realDir: string;
+  try {
+    realDir = fs.realpathSync(dir);
+  } catch {
+    return out;
+  }
+  const dirKey = process.platform === 'win32' ? realDir.toLowerCase() : realDir;
+  if (visitedDirs.has(dirKey)) return out;
+  visitedDirs.add(dirKey);
+
+  let entries: fs.Dirent[];
+  try {
+    entries = fs.readdirSync(dir, { withFileTypes: true });
+  } catch {
+    return out;
+  }
+
   for (const entry of entries) {
     const full = path.join(dir, entry.name);
     if (entry.isDirectory()) {
-      walkFiles(full, ext, out);
+      walkFiles(full, ext, out, visitedDirs);
     } else if (entry.isFile() && entry.name.toLowerCase().endsWith(ext)) {
       out.push(full);
     }
   }
   return out;
-}
-
-function parseFtlFile(
-  content: string,
-  map: Map<string, { val?: string; desc?: string; suffix?: string }>
-) {
-  const text = content.charCodeAt(0) === 0xfeff ? content.slice(1) : content;
-  const lines = text.split(/\r?\n/);
-  let currentKey: string | null = null;
-  for (const rawLine of lines) {
-    if (!rawLine || rawLine.startsWith('#')) continue;
-    const attrMatch = rawLine.match(/^\s+\.(desc|suffix)\s*=\s*(.*)$/);
-    if (attrMatch && currentKey) {
-      const entry = map.get(currentKey) ?? {};
-      const val = attrMatch[2].trim();
-      if (attrMatch[1] === 'desc') entry.desc = val;
-      if (attrMatch[1] === 'suffix') entry.suffix = val;
-      map.set(currentKey, entry);
-      continue;
-    }
-    const keyMatch = rawLine.match(/^([A-Za-z0-9_-]+)\s*=\s*(.*)$/);
-    if (keyMatch) {
-      currentKey = keyMatch[1];
-      const entry = map.get(currentKey) ?? {};
-      entry.val = keyMatch[2].trim();
-      map.set(currentKey, entry);
-    }
-  }
-}
-
-function resolveFtlValue(
-  raw: string | undefined,
-  ftlMap: Map<string, { val?: string; desc?: string; suffix?: string }>,
-  depth = 0
-): string | undefined {
-  if (!raw || depth > 4) return undefined;
-  let val = raw.trim();
-  if (val === '{ "" }' || val === '{""}' || val === '""') return '';
-  // Simple { ent-Foo.desc } or { ent-Foo }
-  const refMatch = val.match(/^\{\s*([A-Za-z0-9_-]+)(?:\.(desc|suffix))?\s*\}$/);
-  if (refMatch) {
-    const target = ftlMap.get(refMatch[1]);
-    if (!target) return undefined;
-    const picked = refMatch[2] === 'desc' ? target.desc : refMatch[2] === 'suffix' ? target.suffix : target.val;
-    return resolveFtlValue(picked, ftlMap, depth + 1);
-  }
-  // Remove trivial surrounding quotes in fluent literal like { "DEBUG" }
-  const litMatch = val.match(/^\{\s*"([^"]*)"\s*\}$/);
-  if (litMatch) return litMatch[1];
-  if (val.includes('{')) return undefined;
-  return val;
-}
-
-function classifyEntity(folder: string, id: string, tags: string[]): string {
-  const f = folder.toLowerCase();
-  const idLow = id.toLowerCase();
-  if (f.includes('/walls') || f.startsWith('walls') || f.includes('structures/walls') || (tags.includes('Wall') && !f.includes('window'))) {
-    return 'walls';
-  }
-  if (f.includes('/windows') || f.includes('structures/windows') || idLow.includes('window')) return 'windows';
-  if (f.includes('/doors') || f.includes('airlock') || idLow.startsWith('airlock') || idLow.includes('door')) return 'doors';
-  if (f.includes('/furniture') || f.includes('/tables') || f.includes('/chairs') || idLow.startsWith('table') || idLow.startsWith('chair')) return 'furniture';
-  if (f.includes('/power') || idLow.startsWith('cable') || f.includes('cable')) return 'power';
-  if (f.includes('/piping') || f.includes('atmos') || idLow.startsWith('gaspipe') || idLow.startsWith('gasvent') || idLow.startsWith('gaspressure') || idLow.startsWith('gasmixer') || idLow.startsWith('gasfilter')) return 'pipes';
-  if (f.includes('/tiles') || f.includes('catwalk') || idLow.includes('catwalk') || idLow.includes('carpet')) return 'floors';
-  if (
-    f.includes('/machines') ||
-    f.includes('/storage') ||
-    f.includes('/wallmounts') ||
-    f.includes('/decoration') ||
-    f.includes('/posters') ||
-    f.includes('structures/')
-  ) {
-    return 'machinery';
-  }
-  if (f.includes('/mobs') || f.startsWith('mobs') || f.includes('terrorspider') || f.includes('spider_queen')) return 'mobs';
-  if (f.includes('/markers') || f.startsWith('markers') || f.includes('spawnrole')) return 'markers';
-  if (
-    f.includes('/objects') ||
-    f.startsWith('objects') ||
-    f.includes('/weapons') ||
-    f.includes('/ammo') ||
-    f.includes('/clothing') ||
-    f.includes('/documents') ||
-    f.includes('/plushie') ||
-    f.includes('spaceguns') ||
-    f.includes('deadsector') ||
-    f.includes('catalog/')
-  ) {
-    return 'objects';
-  }
-  return 'other';
-}
-
-function classifyDecal(folder: string, fileBase: string, id: string, tags: string[]): string {
-  const f = folder.toLowerCase();
-  const fb = fileBase.toLowerCase();
-  const lowId = id.toLowerCase();
-  const tagSet = new Set(tags.map((t) => t.toLowerCase()));
-  if (tagSet.has('overlay') || f.includes('overlays') || fb.includes('grayscale') || fb.includes('markup')) return 'overlay';
-  if (fb.includes('crayon')) return 'crayons';
-  if (fb.includes('flora') || tagSet.has('flora') || fb.includes('rock') || fb.includes('planet')) return 'flora';
-  if (fb.includes('dirty') || fb.includes('burnt') || tagSet.has('dirty')) return 'dirty';
-  if (fb.includes('stair')) return 'stairs';
-  if (fb.includes('letter') || fb.includes('sign') || fb.includes('logo')) return 'lettering';
-  if (fb.includes('bricktile') || fb.includes('minitile') || fb.includes('slat') || fb.includes('trim') || fb.includes('concrete')) return 'tiles';
-  if (tagSet.has('markings') || fb.includes('marking') || lowId.includes('stripe') || lowId.includes('arrow')) return 'markings';
-  return 'other';
-}
-
-function classifyTile(id: string, fileBase: string, isSpace: boolean, isSubfloor: boolean): string {
-  if (isSpace || id === 'Space') return 'space';
-  if (fileBase.includes('plating') || isSubfloor) return 'plating';
-  if (fileBase.includes('planet') || fileBase.includes('ironsand')) return 'planet';
-  if (fileBase.includes('floor')) return 'floors';
-  return 'other';
-}
-
-function parseSimpleTomlParallax(text: string): {
-  clearColor?: string;
-  toAlpha: boolean;
-  pointLayers: ParallaxPointLayer[];
-} {
-  let clearColor: string | undefined;
-  let toAlpha = false;
-  const pointLayers: ParallaxPointLayer[] = [];
-
-  const blocks = text.split(/^\[\[layers\]\]\s*$/m).slice(1);
-  for (const block of blocks) {
-    const kv: Record<string, string> = {};
-    for (const line of block.split(/\r?\n/)) {
-      const clean = line.replace(/#.*$/, '').trim();
-      if (!clean) continue;
-      const m = clean.match(/^([A-Za-z0-9_]+)\s*=\s*(.+)$/);
-      if (!m) continue;
-      kv[m[1]] = m[2].trim().replace(/^["']|["']$/g, '');
-    }
-    if (kv.type === 'clear') {
-      clearColor = kv.color || '#000000';
-    } else if (kv.type === 'toalpha') {
-      toAlpha = true;
-    } else if (kv.type === 'points') {
-      pointLayers.push({
-        type: 'points',
-        color: kv.closecolor || kv.color || '#FFFFFF',
-        count: Number(kv.count ?? 500),
-        seed: Number(kv.seed ?? 1),
-        pointSize: Number(kv.pointsize ?? 1),
-        mask: kv.mask === 'true',
-        maskOctaves: Number(kv.maskoctaves ?? 4),
-        maskPersistence: Number(kv.maskpersistence ?? 0.5),
-        maskPower: Number(kv.maskpower ?? 0.35),
-        maskLacunarity: Number(kv.masklacunarity ?? 1.5),
-        maskFrequency: Number(kv.maskfrequency ?? 3),
-        maskThreshold: Number(kv.maskthreshold ?? 0.37),
-        maskSeed: Number(kv.maskseed ?? 1),
-      });
-    }
-  }
-  return { clearColor, toAlpha, pointLayers };
-}
-
-function parseParallaxLayers(
-  ss14Root: string,
-  rawLayers: unknown,
-  tomlCache: Map<string, { clearColor?: string; toAlpha: boolean; pointLayers: ParallaxPointLayer[] }>
-): ParallaxConfigLayer[] {
-  if (!Array.isArray(rawLayers)) return [];
-  const result: ParallaxConfigLayer[] = [];
-  for (const layer of rawLayers) {
-    if (!layer || typeof layer !== 'object') continue;
-    const slowness = Number(layer.slowness ?? 1);
-    const scale = parseVec2(layer.scale) ?? [1, 1];
-    const tiled = layer.tiled === false ? false : undefined;
-    const controlHomePosition = parseVec2(layer.controlHomePosition) ?? undefined;
-    const worldHomePosition = parseVec2(layer.worldHomePosition) ?? undefined;
-    const scrolling = parseVec2(layer.scrolling) ?? undefined;
-    const tex = layer.texture;
-    if (!tex || typeof tex !== 'object') continue;
-    if (tex.path) {
-      const normalized = normalizeTexPath(tex.path);
-      if (!normalized) continue;
-      result.push({
-        kind: 'image',
-        path: normalized,
-        slowness,
-        scale,
-        ...(tiled === false ? { tiled: false } : {}),
-        ...(controlHomePosition ? { controlHomePosition } : {}),
-        ...(worldHomePosition ? { worldHomePosition } : {}),
-        ...(scrolling ? { scrolling } : {}),
-      });
-    } else if (tex.configPath) {
-      const cfgRel = String(tex.configPath).replace(/^\//, '').replace(/\//g, path.sep);
-      const cfgFull = path.join(ss14Root, 'Resources', cfgRel);
-      let parsed = tomlCache.get(cfgFull);
-      if (!parsed && fs.existsSync(cfgFull)) {
-        parsed = parseSimpleTomlParallax(fs.readFileSync(cfgFull, 'utf-8'));
-        tomlCache.set(cfgFull, parsed);
-      }
-      if (parsed) {
-        result.push({
-          kind: 'generated',
-          id: tex.id,
-          slowness,
-          scale,
-          ...(tiled === false ? { tiled: false } : {}),
-          ...(controlHomePosition ? { controlHomePosition } : {}),
-          ...(worldHomePosition ? { worldHomePosition } : {}),
-          ...(scrolling ? { scrolling } : {}),
-          clearColor: parsed.clearColor,
-          toAlpha: parsed.toAlpha,
-          pointLayers: parsed.pointLayers,
-        });
-      }
-    }
-  }
-  return result;
-}
-
-interface RawProto {
-  id: string;
-  parents: string[];
-  abstract: boolean;
-  data: Record<string, any>;
-  folder: string;
-  fileBase: string;
-}
-
-function toParentList(raw: unknown): string[] {
-  if (typeof raw === 'string') return [raw];
-  if (Array.isArray(raw)) return raw.filter((x): x is string => typeof x === 'string');
-  return [];
-}
-
-function buildComponentMap(comps: unknown): Map<string, Record<string, any>> {
-  const map = new Map<string, Record<string, any>>();
-  if (!Array.isArray(comps)) return map;
-  for (const c of comps) {
-    if (c && typeof c === 'object' && typeof c.type === 'string') {
-      const existing = map.get(c.type);
-      map.set(c.type, existing ? { ...existing, ...c } : { ...c });
-    }
-  }
-  return map;
-}
-
-function resolveEntityInheritance(
-  id: string,
-  rawMap: Map<string, RawProto>,
-  cache: Map<string, { data: Record<string, any>; comps: Map<string, Record<string, any>> }>,
-  visiting = new Set<string>()
-): { data: Record<string, any>; comps: Map<string, Record<string, any>> } | null {
-  const hit = cache.get(id);
-  if (hit) return hit;
-  if (visiting.has(id)) return null;
-  const raw = rawMap.get(id);
-  if (!raw) return null;
-
-  visiting.add(id);
-  const mergedData: Record<string, any> = {};
-  const mergedComps = new Map<string, Record<string, any>>();
-
-  for (const pid of raw.parents) {
-    const parentResolved = resolveEntityInheritance(pid, rawMap, cache, visiting);
-    if (!parentResolved) continue;
-    for (const [k, v] of Object.entries(parentResolved.data)) {
-      if (k === 'id' || k === 'parent' || k === 'abstract' || k === 'components') continue;
-      if (k === 'placement' && v && typeof v === 'object') {
-        mergedData.placement = { ...(mergedData.placement ?? {}), ...v };
-      } else if (k === 'categories' && Array.isArray(v)) {
-        const prev = Array.isArray(mergedData.categories) ? mergedData.categories : [];
-        mergedData.categories = Array.from(new Set([...prev, ...v]));
-      } else if (v !== undefined) {
-        mergedData[k] = v;
-      }
-    }
-    for (const [ctype, cobj] of parentResolved.comps.entries()) {
-      const prev = mergedComps.get(ctype);
-      if (!prev) {
-        mergedComps.set(ctype, { ...cobj });
-      } else {
-        const next = { ...prev, ...cobj };
-        // Special merge for NodeContainer nodes & Tag tags
-        if (ctype === 'Tag' && Array.isArray(prev.tags) && Array.isArray(cobj.tags)) {
-          next.tags = Array.from(new Set([...prev.tags, ...cobj.tags]));
-        }
-        if (ctype === 'Sprite' && prev.sprite && !cobj.sprite) {
-          next.sprite = prev.sprite;
-        }
-        if (ctype === 'Sprite' && prev.drawdepth && !cobj.drawdepth) {
-          next.drawdepth = prev.drawdepth;
-        }
-        if (ctype === 'Icon' && prev.sprite && !cobj.sprite) {
-          next.sprite = prev.sprite;
-        }
-        mergedComps.set(ctype, next);
-      }
-    }
-  }
-
-  for (const [k, v] of Object.entries(raw.data)) {
-    if (k === 'id' || k === 'parent' || k === 'abstract' || k === 'components') continue;
-    if (k === 'placement' && v && typeof v === 'object') {
-      mergedData.placement = { ...(mergedData.placement ?? {}), ...v };
-    } else if (k === 'categories' && Array.isArray(v)) {
-      const prev = Array.isArray(mergedData.categories) ? mergedData.categories : [];
-      mergedData.categories = Array.from(new Set([...prev, ...v]));
-    } else if (v !== undefined) {
-      mergedData[k] = v;
-    }
-  }
-  const ownComps = buildComponentMap(raw.data.components);
-  for (const [ctype, cobj] of ownComps.entries()) {
-    const prev = mergedComps.get(ctype);
-    if (!prev) {
-      mergedComps.set(ctype, { ...cobj });
-    } else {
-      const next = { ...prev, ...cobj };
-      if (ctype === 'Tag' && Array.isArray(prev.tags) && Array.isArray(cobj.tags)) {
-        next.tags = Array.from(new Set([...prev.tags, ...cobj.tags]));
-      }
-      mergedComps.set(ctype, next);
-    }
-  }
-
-  visiting.delete(id);
-  const res = { data: mergedData, comps: mergedComps };
-  cache.set(id, res);
-  return res;
-}
-
-function resolveTileInheritance(
-  id: string,
-  rawMap: Map<string, RawProto>,
-  cache: Map<string, Record<string, any>>,
-  visiting = new Set<string>()
-): Record<string, any> | null {
-  const hit = cache.get(id);
-  if (hit) return hit;
-  if (visiting.has(id)) return null;
-  const raw = rawMap.get(id);
-  if (!raw) return null;
-
-  visiting.add(id);
-  let merged: Record<string, any> = {};
-  for (const pid of raw.parents) {
-    const p = resolveTileInheritance(pid, rawMap, cache, visiting);
-    if (p) merged = { ...merged, ...p };
-  }
-  merged = { ...merged, ...raw.data };
-  visiting.delete(id);
-  cache.set(id, merged);
-  return merged;
-}
-
-// PipeDirection bitmask (N=1, S=2, E=4, W=8)
-const PIPE_DIR_MASK: Record<string, number> = {
-  None: 0,
-  North: 1,
-  South: 2,
-  East: 4,
-  West: 8,
-  Longitudinal: 1 | 2,
-  Lateral: 4 | 8,
-  SEBend: 2 | 4,
-  SWBend: 2 | 8,
-  NEBend: 1 | 4,
-  NWBend: 1 | 8,
-  TNorth: 1 | 4 | 8,
-  TSouth: 2 | 4 | 8,
-  TEast: 1 | 2 | 4,
-  TWest: 1 | 2 | 8,
-  Fourway: 1 | 2 | 4 | 8,
-  All: 1 | 2 | 4 | 8,
-};
-
-function parsePipeDirsFromNodeContainer(nc: Record<string, any> | undefined): number {
-  if (!nc?.nodes || typeof nc.nodes !== 'object') return 0;
-  let mask = 0;
-  for (const node of Object.values(nc.nodes) as any[]) {
-    if (!node || typeof node !== 'object') continue;
-    const pd = node.pipeDirection;
-    if (typeof pd === 'string' && pd in PIPE_DIR_MASK) {
-      mask |= PIPE_DIR_MASK[pd];
-    }
-  }
-  return mask;
-}
-
-function inferPipeColor(id: string, comps: Map<string, Record<string, any>>): string | undefined {
-  const colorComp = comps.get('AtmosPipeColor');
-  if (colorComp?.color) {
-    const norm = normalizeColor(colorComp.color);
-    if (norm) return norm;
-  }
-  const low = id.toLowerCase();
-  if (low.includes('distribution')) return '#4479CC';
-  if (low.includes('waste')) return '#CC3B3B';
-  if (low.includes('mixedair')) return '#3BB559';
-  if (low.includes('teghot')) return '#E07B28';
-  if (low.includes('tegcold')) return '#52B4E9';
-  return undefined;
-}
-
-function inferPipeLayer(id: string, drawDepth: number): 0 | 1 | 2 {
-  if (id.endsWith('Alt2') || drawDepth === -17) return 2;
-  if (id.endsWith('Alt1') || drawDepth === -16) return 1;
-  return 0;
-}
-
-function parseDrawDepth(raw: unknown): number {
-  if (typeof raw === 'number' && Number.isFinite(raw)) return raw;
-  if (typeof raw === 'string') {
-    if (raw in DRAW_DEPTH_MAP) return DRAW_DEPTH_MAP[raw];
-    const num = Number(raw);
-    if (Number.isFinite(num)) return num;
-  }
-  return 0;
 }
 
 export class SS14Repository {
@@ -684,7 +121,7 @@ export class SS14Repository {
     let errors = 0;
 
     // 1. Load Fluent localizations (selected locale + en-US tiles fallback)
-    const ftlMap = new Map<string, { val?: string; desc?: string; suffix?: string }>();
+    const ftlMap: FtlEntryMap = new Map();
     const ftlDirs = [
       path.join(this.ss14Root, 'Resources', 'Locale', 'en-US', 'tiles'),
       path.join(this.ss14Root, 'Resources', 'Locale', this.locale),
@@ -729,7 +166,9 @@ export class SS14Repository {
         continue;
       }
 
-      if (!/type:\s*(entity|tile|entityCategory|decal|palette|parallax|sourcePort|sinkPort|accessLevel|accessGroup)\b/.test(txt)) continue;
+      if (!/type:\s*(entity|tile|entityCategory|decal|palette|parallax|sourcePort|sinkPort|accessLevel|accessGroup)\b/.test(txt)) {
+        continue;
+      }
 
       let docs: Record<string, any>[];
       try {
@@ -833,14 +272,15 @@ export class SS14Repository {
     }
 
     decals.sort((a, b) => a.id.localeCompare(b.id, 'en'));
-    // Put Departmental palette first for instant SS14 mapping convenience
     const palOrder = new Map<string, number>([
       ['Departmental', 0],
       ['Sixteen', 1],
       ['Advanced', 2],
       ['Text', 3],
     ]);
-    palettes.sort((a, b) => (palOrder.get(a.id) ?? 99) - (palOrder.get(b.id) ?? 99) || a.name.localeCompare(b.name, 'en'));
+    palettes.sort(
+      (a, b) => (palOrder.get(a.id) ?? 99) - (palOrder.get(b.id) ?? 99) || a.name.localeCompare(b.name, 'en')
+    );
 
     const tileCache = new Map<string, Record<string, any>>();
     const tiles: TileProto[] = [];
@@ -869,7 +309,6 @@ export class SS14Repository {
       });
     }
 
-    // Put Space & Plating first, then alphabetical by Russian name
     const tileOrder = new Map<string, number>([
       ['Space', 0],
       ['Plating', 1],
@@ -885,9 +324,7 @@ export class SS14Repository {
       return a.name.localeCompare(b.name, 'ru');
     });
 
-    // 4. Resolve ALL Entities (already collected from Resources/Prototypes/**/*.yml)
-    const entityFiles = { length: entityFileCount };
-
+    // 4. Resolve ALL Entities
     const entCache = new Map<string, { data: Record<string, any>; comps: Map<string, Record<string, any>> }>();
     const entities: EntityProto[] = [];
     const entityCompsMap = new Map<string, Record<string, any>[]>();
@@ -1078,7 +515,6 @@ export class SS14Repository {
         };
       }
 
-      // Skip entities with absolutely no visual representation
       if (!baseSpritePath && !iconSprite && layers.length === 0) continue;
       if (hideInMenu) continue;
 
@@ -1112,7 +548,6 @@ export class SS14Repository {
             .map((g: any[]) => g.filter((t: any) => typeof t === 'string'))
             .filter((g: string[]) => g.length > 0)
         : undefined;
-      // SS14 airlocks/windoors/lockable buttons delegate AccessReader to a board inside ContainerFill!
       if ((!defaultAccess || defaultAccess.length === 0) && accessProviderContainer) {
         const cfComp = comps.get('ContainerFill');
         const slotList = cfComp?.containers?.[accessProviderContainer];
@@ -1175,7 +610,6 @@ export class SS14Repository {
       });
     }
 
-    // Prioritize clean standard entities (no suffix or short names), alphabetical
     entities.sort((a, b) => {
       const aHasDir = a.iconSmooth || a.cableVis ? 0 : 1;
       const bHasDir = b.iconSmooth || b.cableVis ? 0 : 1;
@@ -1183,8 +617,7 @@ export class SS14Repository {
       return a.name.localeCompare(b.name, 'ru');
     });
 
-    // Parse ALL parallax prototypes discovered anywhere in Resources/Prototypes/**/*.yml
-    const tomlCache = new Map<string, { clearColor?: string; toAlpha: boolean; pointLayers: ParallaxPointLayer[] }>();
+    const tomlCache = new Map<string, ParsedTomlParallax>();
     const parallaxes: ParallaxProto[] = [];
     for (const [id, doc] of rawParallaxes.entries()) {
       const layerSource = Array.isArray(doc.layers) ? doc.layers : Array.isArray(doc.layersLQ) ? doc.layersLQ : [];
@@ -1207,9 +640,6 @@ export class SS14Repository {
     const accessLevelsList = Array.from(accessLevelsMap.values()).sort((a, b) => a.id.localeCompare(b.id));
     const accessGroupsList = Array.from(accessGroupsMap.values()).sort((a, b) => a.id.localeCompare(b.id));
 
-    // Detect target repository's DeviceLinkSource.linkedPorts serialization format:
-    // - Legacy ValueTuple HashSet<(..., ...)> -> 'tuple' (`- - Source\n  - Sink`)
-    // - Current upstream struct/record pair -> 'object' (`- source: ...\n  sink: ...`)
     let linkedPortsFormat: 'tuple' | 'object' = 'object';
     try {
       const compPath = path.join(this.ss14Root, 'Content.Shared', 'DeviceLinking', 'DeviceLinkSourceComponent.cs');
@@ -1229,9 +659,6 @@ export class SS14Repository {
       linkedPortsFormat = 'object';
     }
 
-    // Detect target repository's decal serialization format:
-    // - Current upstream (`ChunkEntity` + `DecalChunk` entities) -> 'DecalChunk'
-    // - Legacy (`DecalGrid` component on grid entity) -> 'DecalGrid'
     let decalFormat: 'DecalGrid' | 'DecalChunk' = 'DecalGrid';
     try {
       const decalChunkCs = path.join(this.ss14Root, 'Content.Shared', 'Decals', 'DecalChunkComponent.cs');
@@ -1260,7 +687,7 @@ export class SS14Repository {
         decals: decals.length,
         palettes: palettes.length,
         parallaxes: parallaxes.length,
-        entityFiles: entityFiles.length,
+        entityFiles: entityFileCount,
         ftlEntries: ftlMap.size,
         errors,
       },
@@ -1369,23 +796,15 @@ export class SS14Repository {
     return this.componentCatalog ?? [];
   }
 
-  private isInsideTexturesDir(candidate: string): boolean {
-    const resolvedBase = path.resolve(this.texturesDir);
-    const resolvedTarget = path.resolve(candidate);
-    const base = process.platform === 'win32' ? resolvedBase.toLowerCase() : resolvedBase;
-    const target = process.platform === 'win32' ? resolvedTarget.toLowerCase() : resolvedTarget;
-    return target === base || target.startsWith(base + path.sep);
-  }
-
   getRsiMeta(relPath: string): RsiMeta | null {
     const clean = relPath.replace(/\\/g, '/').replace(/^\/+/, '');
-    if (clean.includes('\0')) return null;
+    if (!clean || clean.includes('\0')) return null;
     if (this.rsiMetaCache.has(clean)) return this.rsiMetaCache.get(clean) ?? null;
 
     const fullDir = path.resolve(this.texturesDir, clean);
-    if (!this.isInsideTexturesDir(fullDir)) return null;
+    if (!isPathInsideRoot(this.texturesDir, fullDir)) return null;
     const metaFile = path.join(fullDir, 'meta.json');
-    if (!fs.existsSync(metaFile)) {
+    if (!isPathInsideRoot(this.texturesDir, metaFile) || !fs.existsSync(metaFile)) {
       this.rsiMetaCache.set(clean, null);
       return null;
     }
@@ -1406,11 +825,17 @@ export class SS14Repository {
     } catch {
       return null;
     }
-    if (decoded.includes('\0')) return null;
+    if (!decoded || decoded.includes('\0')) return null;
     const clean = decoded.replace(/\\/g, '/').replace(/^\/+/, '');
+    const ext = path.extname(clean).toLowerCase();
+    if (!ALLOWED_TEXTURE_EXTS.has(ext)) return null;
     const full = path.resolve(this.texturesDir, clean);
-    if (!this.isInsideTexturesDir(full)) return null;
-    if (fs.existsSync(full) && fs.statSync(full).isFile()) return full;
+    if (!isPathInsideRoot(this.texturesDir, full)) return null;
+    try {
+      if (fs.existsSync(full) && fs.statSync(full).isFile()) return full;
+    } catch {
+      return null;
+    }
     return null;
   }
 }
